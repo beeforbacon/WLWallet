@@ -1,0 +1,842 @@
+diff --git a/apps/rn-wallet-demo/src/WalletApp.tsx b/apps/rn-wallet-demo/src/WalletApp.tsx
+index 29e978c..9848187 100644
+--- a/apps/rn-wallet-demo/src/WalletApp.tsx
++++ b/apps/rn-wallet-demo/src/WalletApp.tsx
+@@ -47,6 +47,7 @@ import { SendScreen } from './screens/send/SendScreen';
+ import { SettingsScreen } from './screens/settings/SettingsScreen';
+ import { ExitScreen } from './screens/exit/ExitScreen';
+ import { PhraseBackupBanner, usePhraseDeleteGuard } from './wlwallet/PhraseBackup';
++import { LabelsProvider, deleteLabels } from './wlwallet/labels';
+ import { showBackupBanner } from './wlwallet/phraseVaultCrypto';
+ import type { PhraseBackup } from './wlwallet/phraseVaultCrypto';
+ import {
+@@ -322,6 +323,7 @@ export function WalletApp() {
+       }
+       await removeWallet(entry.id);
+       await deletePhrase(entry.id);
++      await deleteLabels(entry.id);
+       refresh();
+     },
+     [activeEntry, stop, refresh],
+@@ -368,6 +370,7 @@ export function WalletApp() {
+     ]);
+     for (const w of all) {
+       await deletePhrase(w.id);
++      await deleteLabels(w.id);
+     }
+     refresh();
+     setSelectedWalletId(null);
+@@ -771,6 +774,7 @@ export function WalletApp() {
+   }
+ 
+   return (
++    <LabelsProvider walletId={activeEntry?.id ?? null}>
+     <AppShell tab={tab} onTab={setTab} network={network}>
+       {showBackupBanner(phraseState) ? (
+         <PhraseBackupBanner onPress={() => setTab('settings')} />
+@@ -783,6 +787,7 @@ export function WalletApp() {
+         <SendScreen
+           onNavigate={setTab}
+           balanceSat={balanceSat(balance)}
++          spendableSat={balance ? balanceSat(balance) : null}
+           creditSat={creditAvailableSat(balance)}
+           network={network}
+         />
+@@ -800,5 +805,6 @@ export function WalletApp() {
+       ) : null}
+       {tab === 'exit' ? <ExitScreen onNavigate={setTab} /> : null}
+     </AppShell>
++    </LabelsProvider>
+   );
+ }
+diff --git a/apps/rn-wallet-demo/src/components/ActivityRow.tsx b/apps/rn-wallet-demo/src/components/ActivityRow.tsx
+index 8fb1036..5d735e4 100644
+--- a/apps/rn-wallet-demo/src/components/ActivityRow.tsx
++++ b/apps/rn-wallet-demo/src/components/ActivityRow.tsx
+@@ -1,5 +1,5 @@
+ import { useState } from 'react';
+-import { Modal, Pressable, Text, View } from 'react-native';
++import { Modal, Pressable, Text, TextInput, View } from 'react-native';
+ import {
+   Activity,
+   ArrowDownLeft,
+@@ -7,6 +7,7 @@ import {
+   Layers,
+   LogOut,
+   type LucideIcon,
++  Pencil,
+   QrCode,
+   Zap,
+ } from 'lucide-react-native';
+@@ -15,7 +16,9 @@ import { formatSats, formatTimestamp, shortKey } from '../lib/format';
+ import { Palette, fonts } from '../theme/tokens';
+ import { useTheme } from '../theme/ThemeProvider';
+ import { useThemedStyles } from '../theme/useThemedStyles';
+-import { GhostButton } from './ui/Button';
++import { GhostButton, PrimaryButton } from './ui/Button';
++import { useLabels } from '../wlwallet/labels';
++import { LABEL_MAX, entryTitle } from '../wlwallet/labelsCore';
+ import { CopyRow } from './ui/CopyRow';
+ import { QRCode } from './ui/QRCode';
+ 
+@@ -71,6 +74,33 @@ const makeStyles = (p: Palette) => ({
+   main: {
+     flex: 1,
+   },
++  titleRow: {
++    alignItems: 'center' as const,
++    flexDirection: 'row' as const,
++    gap: 6,
++  },
++  titleText: {
++    flexShrink: 1,
++  },
++  labelInput: {
++    backgroundColor: p.well,
++    borderColor: p.border,
++    borderWidth: 1,
++    color: p.text,
++    fontFamily: fonts.sans,
++    fontSize: 14,
++    marginTop: 16,
++    paddingHorizontal: 12,
++    paddingVertical: 10,
++  },
++  labelActions: {
++    flexDirection: 'row' as const,
++    gap: 12,
++    marginTop: 20,
++  },
++  labelAction: {
++    flex: 1,
++  },
+   title: {
+     color: p.text,
+     fontFamily: fonts.sansMedium,
+@@ -225,11 +255,17 @@ export function ActivityRow({ entry }: { entry: Entry }) {
+       ? entry.request.lightningInvoice
+       : '';
+   const [invoiceOpen, setInvoiceOpen] = useState(false);
++  // WLWallet: the user's own label wins over the stored note; tap the row to
++  // add or edit it. Display only.
++  const { labels, setLabel, enabled: labelsEnabled } = useLabels();
++  const label = labels[entry.id];
++  const [labelOpen, setLabelOpen] = useState(false);
+   const sign = incoming ? '+' : '-';
+-  const title =
+-    entry.note ||
+-    (cooperativeSend ? 'Sent' : KIND_LABEL[entry.kind]) ||
+-    entry.kind;
++  const title = entryTitle(
++    label,
++    entry.note,
++    (cooperativeSend ? 'Sent' : KIND_LABEL[entry.kind]) || entry.kind,
++  );
+   const time = formatTimestamp(entry.createdAt);
+   const meta = entry.counterparty
+     ? `${shortKey(entry.counterparty, 10, 6)}${time ? ` · ${time}` : ''}`
+@@ -242,14 +278,27 @@ export function ActivityRow({ entry }: { entry: Entry }) {
+   const statusBg = failed ? palette.badSoft : palette.warnSoft;
+ 
+   return (
+-    <View style={styles.row}>
++    <Pressable
++      style={styles.row}
++      onPress={labelsEnabled && entry.id ? () => setLabelOpen(true) : undefined}
++      accessibilityRole={labelsEnabled ? 'button' : undefined}
++      accessibilityLabel={labelsEnabled ? `${title}. Tap to ${label ? 'edit' : 'add'} a label` : undefined}
++    >
+       <View style={styles.iconBox}>
+         <Icon size={15} color={incoming ? palette.sky : palette.orange} />
+       </View>
+       <View style={styles.main}>
+-        <Text style={styles.title} numberOfLines={1}>
+-          {title}
+-        </Text>
++        <View style={styles.titleRow}>
++          <Text style={[styles.title, styles.titleText]} numberOfLines={1}>
++            {title}
++          </Text>
++          {label ? <Pencil size={11} color={palette.faint} /> : null}
++        </View>
++        {label && entry.note && entry.note !== label ? (
++          <Text style={styles.meta} numberOfLines={1}>
++            {entry.note}
++          </Text>
++        ) : null}
+         {meta ? (
+           <Text style={styles.meta} numberOfLines={1}>
+             {meta}
+@@ -306,7 +355,93 @@ export function ActivityRow({ entry }: { entry: Entry }) {
+           onClose={() => setInvoiceOpen(false)}
+         />
+       ) : null}
+-    </View>
++      {labelOpen ? (
++        <LabelDialog
++          initial={label ?? ''}
++          suggestion={entry.note}
++          onSave={(next) => setLabel(entry.id, next)}
++          onClose={() => setLabelOpen(false)}
++        />
++      ) : null}
++    </Pressable>
++  );
++}
++
++// LabelDialog edits one entry's label. Saving an empty label removes it.
++function LabelDialog({
++  initial,
++  suggestion,
++  onSave,
++  onClose,
++}: {
++  initial: string;
++  suggestion: string;
++  onSave: (label: string) => Promise<void>;
++  onClose: () => void;
++}) {
++  const { palette } = useTheme();
++  const styles = useThemedStyles(makeStyles);
++  const [text, setText] = useState(initial);
++  const [saving, setSaving] = useState(false);
++  const [error, setError] = useState('');
++
++  async function save(value: string) {
++    setSaving(true);
++    setError('');
++    try {
++      await onSave(value);
++      onClose();
++    } catch {
++      setError('Could not save the label. Try again.');
++      setSaving(false);
++    }
++  }
++
++  return (
++    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
++      <Pressable style={styles.backdrop} onPress={onClose}>
++        <Pressable style={styles.card} onPress={() => undefined}>
++          <View style={styles.hairline} />
++          <Text style={styles.dialogTitle}>{initial ? 'Edit label' : 'Add label'}</Text>
++          <Text style={styles.dialogSubtitle}>
++            Only on this phone. It does not change the payment.
++          </Text>
++          <TextInput
++            value={text}
++            onChangeText={setText}
++            maxLength={LABEL_MAX}
++            placeholder={suggestion || 'e.g. coffee, rent, refund'}
++            placeholderTextColor={palette.faint}
++            autoFocus
++            autoCapitalize="sentences"
++            autoCorrect={false}
++            onSubmitEditing={() => void save(text)}
++            style={styles.labelInput}
++          />
++          {error ? <Text style={styles.failReason}>{error}</Text> : null}
++          <View style={styles.labelActions}>
++            {initial ? (
++              <View style={styles.labelAction}>
++                <GhostButton onPress={() => void save('')} disabled={saving}>
++                  Remove
++                </GhostButton>
++              </View>
++            ) : (
++              <View style={styles.labelAction}>
++                <GhostButton onPress={onClose} disabled={saving}>
++                  Cancel
++                </GhostButton>
++              </View>
++            )}
++            <View style={styles.labelAction}>
++              <PrimaryButton onPress={() => void save(text)} busy={saving} disabled={saving}>
++                Save
++              </PrimaryButton>
++            </View>
++          </View>
++        </Pressable>
++      </Pressable>
++    </Modal>
+   );
+ }
+ 
+diff --git a/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx b/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
+index 51ed2a3..535a1c8 100644
+--- a/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
++++ b/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
+@@ -15,6 +15,7 @@ import { InlineError } from '../../components/ui/InlineError';
+ import { Label } from '../../components/ui/Label';
+ import { SummaryRow } from '../../components/ui/SummaryRow';
+ import { approx, countdown, formatSats } from '../../lib/format';
++import { checkSendFit } from '../../wlwallet/sendFit';
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+@@ -136,8 +137,11 @@ export function QuoteReview({
+   onConfirm,
+   onRefresh,
+   network,
++  spendableSat,
+ }: {
+   network: string;
++  // WLWallet: spendable balance (null while it loads), for the fit check.
++  spendableSat: number | null;
+   quote: PrepareSendResult;
+   destination: string;
+   expired: boolean;
+@@ -150,6 +154,21 @@ export function QuoteReview({
+ }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
++  // WLWallet: block Confirm when the quoted total cannot fit the spendable
++  // balance (mainnet 2026-10-24: 2,500 + 8 fee against 2,500 failed after
++  // Confirm). The daemon stays authoritative; this only refuses the impossible.
++  const fit = checkSendFit(
++    {
++      amountSat: quote.amountSat,
++      expectedFeeSat: quote.expectedFeeSat,
++      feeKnown: quote.feeKnown,
++      expectedTotalOutflowSat: quote.expectedTotalOutflowSat,
++      totalOutflowKnown: quote.totalOutflowKnown,
++      creditTopupSat: quote.creditPreview?.creditTopupSat,
++    },
++    spendableSat,
++  );
++  const blocked = fit.kind === 'over' || fit.kind === 'balanceUnknown';
+   const showTo =
+     quote.destinationSummary && quote.destinationSummary !== destination.trim();
+ 
+@@ -189,6 +208,38 @@ export function QuoteReview({
+         />
+       </View>
+ 
++      {!expired && fit.kind === 'over' ? (
++        <View style={[styles.callout, styles.calloutBad]}>
++          <AlertTriangle size={14} color={palette.bad} style={{ marginTop: 2 }} />
++          <Text style={[styles.calloutText, { color: palette.bad }]}>
++            Not enough funds. This payment needs {formatSats(fit.totalSat)} sats
++            {quote.feeKnown ? ' including the fee' : ''}, and you can spend{' '}
++            {formatSats(spendableSat ?? 0)} ({formatSats(fit.shortfallSat)} short).
++            {fit.suggestedMaxSat !== null
++              ? ` Ask the receiver for an invoice of at most ${formatSats(fit.suggestedMaxSat)} sats.`
++              : ''}
++          </Text>
++        </View>
++      ) : null}
++      {!expired && fit.kind === 'feeUnknown' ? (
++        <View style={[styles.callout, styles.calloutWarn]}>
++          <AlertTriangle size={14} color={palette.warn} style={{ marginTop: 2 }} />
++          <Text style={[styles.calloutText, { color: palette.warn }]}>
++            The fee is not known yet. After this amount you have{' '}
++            {formatSats(fit.headroomSat)} sats left for it; if the fee is
++            higher, the payment fails and nothing is sent.
++          </Text>
++        </View>
++      ) : null}
++      {!expired && fit.kind === 'balanceUnknown' ? (
++        <View style={[styles.callout, styles.calloutInfo]}>
++          <Info size={14} color={palette.orange} style={{ marginTop: 2 }} />
++          <Text style={[styles.calloutText, { color: palette.muted }]}>
++            Waiting for your balance to load before this payment can be confirmed.
++          </Text>
++        </View>
++      ) : null}
++
+       {expired ? (
+         <View style={[styles.callout, styles.calloutBad]}>
+           <Timer size={14} color={palette.bad} style={{ marginTop: 2 }} />
+@@ -203,7 +254,7 @@ export function QuoteReview({
+             {quote.warning}
+           </Text>
+         </View>
+-      ) : !quote.feeKnown ? (
++      ) : !quote.feeKnown && fit.kind !== 'feeUnknown' && fit.kind !== 'over' ? (
+         <View style={[styles.callout, styles.calloutInfo]}>
+           <Info size={14} color={palette.orange} style={{ marginTop: 2 }} />
+           <Text style={[styles.calloutText, { color: palette.muted }]}>
+@@ -226,11 +277,19 @@ export function QuoteReview({
+         ) : (
+           <PrimaryButton
+             icon={railIcon(quote.rail)}
+-            onPress={onConfirm}
+-            disabled={busy}
++            onPress={() => {
++              if (!blocked) onConfirm();
++            }}
++            disabled={busy || blocked}
+             busy={busy}
+           >
+-            {busy ? 'Paying…' : 'Confirm & pay'}
++            {busy
++              ? 'Paying…'
++              : fit.kind === 'over'
++                ? 'Not enough funds'
++                : fit.kind === 'balanceUnknown'
++                  ? 'Loading balance…'
++                  : 'Confirm & pay'}
+           </PrimaryButton>
+         )}
+       </View>
+diff --git a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+index 0d5fbae..90e1485 100644
+--- a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+@@ -26,6 +26,7 @@ import { QuoteReview } from './QuoteReview';
+ import { QrScanner } from './QrScanner';
+ import { checkInvoice } from '../../wlwallet/invoiceCheck';
+ import { parseScan } from '../../wlwallet/scanParse';
++import { amountOverBalance } from '../../wlwallet/sendFit';
+ 
+ // nowSeconds is the unix clock the quote countdown compares against.
+ function nowSeconds(): number {
+@@ -193,11 +194,15 @@ const makeStyles = (p: Palette) => ({
+ export function SendScreen({
+   onNavigate,
+   balanceSat,
++  spendableSat,
+   creditSat,
+   network,
+ }: {
+   onNavigate: (tab: AppTab) => void;
+   balanceSat: number;
++  // WLWallet: same as balanceSat but null until the first balance loads, so
++  // the fit check can tell "0 sats" from "not loaded yet".
++  spendableSat: number | null;
+   creditSat: number;
+   network: string;
+ }) {
+@@ -255,6 +260,10 @@ export function SendScreen({
+   const needsAmount = isAddress && !sweepAll && parseScan(dest).kind !== 'unsupported';
+   const amountReady =
+     !needsAmount || (Number.isInteger(Number(amount)) && Number(amount) > 0);
++  // WLWallet: a typed on-chain amount already over the spendable balance can
++  // never be paid; say so before quoting.
++  const amountTooBig =
++    needsAmount && amountReady && amountOverBalance(Number(amount), spendableSat);
+   // The sweep path has nothing to send when the balance is zero.
+   const sweepReady = !sweepAll || balanceSat > 0;
+   const canContinue =
+@@ -263,6 +272,7 @@ export function SendScreen({
+     !invoiceBad &&
+     !unsupportedReason &&
+     amountReady &&
++    !amountTooBig &&
+     sweepReady &&
+     !quoting;
+ 
+@@ -487,6 +497,7 @@ export function SendScreen({
+         </Band>
+         <QuoteReview
+           network={network}
++          spendableSat={spendableSat}
+           quote={quote}
+           destination={dest}
+           expired={secondsLeft <= 0}
+@@ -654,6 +665,16 @@ export function SendScreen({
+             />
+           ) : null}
+ 
++          {amountTooBig ? (
++            <View style={styles.notice}>
++              <AlertTriangle size={14} color={palette.warn} style={{ marginTop: 2 }} />
++              <Text style={styles.noticeText}>
++                That is more than you can spend ({formatSats(spendableSat ?? 0)} sats).
++                Lower the amount, or turn on Send max to send everything minus the fee.
++              </Text>
++            </View>
++          ) : null}
++
+           {isAddress && sweepAll ? (
+             <Field
+               label="Amount (sats)"
+diff --git a/apps/rn-wallet-demo/src/wlwallet/labels.test.mjs b/apps/rn-wallet-demo/src/wlwallet/labels.test.mjs
+new file mode 100644
+index 0000000..bee53ca
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/labels.test.mjs
+@@ -0,0 +1,48 @@
++// Run from apps/rn-wallet-demo:
++//   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/labels.test.mjs
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  LABEL_MAX,
++  cleanLabel,
++  entryTitle,
++  labelsKey,
++  parseLabels,
++  withLabel,
++} from './labelsCore.ts';
++
++test('labels are namespaced per wallet', () => {
++  assert.equal(labelsKey('abc'), 'wlwallet.labels.abc');
++  assert.notEqual(labelsKey('a'), labelsKey('b'));
++});
++
++test('cleanLabel trims, flattens newlines/control chars, caps length', () => {
++  assert.equal(cleanLabel('  coffee \n with\tNate  '), 'coffee with Nate');
++  assert.equal(cleanLabel('a\u0000b'), 'a b');
++  assert.equal(cleanLabel('   '), '');
++  assert.equal(Array.from(cleanLabel('x'.repeat(200))).length, LABEL_MAX);
++  // Emoji are counted as one character, not split in half.
++  assert.equal(Array.from(cleanLabel('☕'.repeat(70))).length, LABEL_MAX);
++});
++
++test('parseLabels survives garbage', () => {
++  assert.deepEqual(parseLabels(null), {});
++  assert.deepEqual(parseLabels('not json'), {});
++  assert.deepEqual(parseLabels('[1,2]'), {});
++  assert.deepEqual(parseLabels('{"e1":"ok","e2":5,"e3":"  ","":"x"}'), { e1: 'ok' });
++});
++
++test('withLabel sets, replaces and removes without mutating', () => {
++  const a = {};
++  const b = withLabel(a, 'e1', ' rent ');
++  assert.deepEqual(a, {});
++  assert.deepEqual(b, { e1: 'rent' });
++  assert.deepEqual(withLabel(b, 'e1', 'rent (Nov)'), { e1: 'rent (Nov)' });
++  assert.deepEqual(withLabel(b, 'e1', '  '), {});
++});
++
++test('title order: label, then stored note, then kind', () => {
++  assert.equal(entryTitle('coffee', 'First receive', 'Received'), 'coffee');
++  assert.equal(entryTitle(undefined, 'First receive', 'Received'), 'First receive');
++  assert.equal(entryTitle('', '', 'Sent'), 'Sent');
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/labels.tsx b/apps/rn-wallet-demo/src/wlwallet/labels.tsx
+new file mode 100644
+index 0000000..1b2d96c
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/labels.tsx
+@@ -0,0 +1,80 @@
++// WLWallet: payment labels, stored on this device per wallet (AsyncStorage,
++// which Android app backup does not copy: allowBackup is off). Display only.
++import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
++import type { ReactNode } from 'react';
++import AsyncStorage from '@react-native-async-storage/async-storage';
++import { LabelMap, labelsKey, parseLabels, withLabel } from './labelsCore';
++
++export async function loadLabels(walletId: string): Promise<LabelMap> {
++  try {
++    return parseLabels(await AsyncStorage.getItem(labelsKey(walletId)));
++  } catch {
++    return {};
++  }
++}
++
++// deleteLabels removes a wallet's labels. Called on every wallet delete/wipe
++// path so labels never outlive their wallet.
++export async function deleteLabels(walletId: string): Promise<void> {
++  await AsyncStorage.removeItem(labelsKey(walletId)).catch(() => undefined);
++}
++
++type LabelsValue = {
++  labels: LabelMap;
++  // setLabel saves (or, with an empty string, removes) a label. Rejects if the
++  // write fails, so the editor can say so instead of pretending it saved.
++  setLabel: (entryId: string, label: string) => Promise<void>;
++  enabled: boolean;
++};
++
++const LabelsContext = createContext<LabelsValue>({
++  labels: {},
++  setLabel: async () => undefined,
++  enabled: false,
++});
++
++export function LabelsProvider({
++  walletId,
++  children,
++}: {
++  walletId: string | null;
++  children: ReactNode;
++}) {
++  const [labels, setLabels] = useState<LabelMap>({});
++
++  useEffect(() => {
++    let live = true;
++    setLabels({});
++    if (walletId) {
++      void loadLabels(walletId).then((m) => {
++        if (live) setLabels(m);
++      });
++    }
++    return () => {
++      live = false;
++    };
++  }, [walletId]);
++
++  const setLabel = useCallback(
++    async (entryId: string, label: string) => {
++      if (!walletId) return;
++      // Read-modify-write from storage, not from state, so two quick edits
++      // cannot drop each other.
++      const next = withLabel(await loadLabels(walletId), entryId, label);
++      await AsyncStorage.setItem(labelsKey(walletId), JSON.stringify(next));
++      setLabels(next);
++    },
++    [walletId],
++  );
++
++  const value = useMemo(
++    () => ({ labels, setLabel, enabled: walletId !== null }),
++    [labels, setLabel, walletId],
++  );
++
++  return <LabelsContext.Provider value={value}>{children}</LabelsContext.Provider>;
++}
++
++export function useLabels(): LabelsValue {
++  return useContext(LabelsContext);
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/labelsCore.ts b/apps/rn-wallet-demo/src/wlwallet/labelsCore.ts
+new file mode 100644
+index 0000000..e369196
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/labelsCore.ts
+@@ -0,0 +1,66 @@
++// WLWallet: pure helpers for payment labels (no React, no storage), so they
++// can be unit tested under node.
++//
++// A label is the user's own name for one activity entry ("coffee", "refund to
++// Nate"). It is display-only: it never changes an amount, a destination or a
++// payment. It is kept on this device only, per wallet, keyed by the daemon's
++// entry id, and deleted with the wallet.
++
++export const LABEL_MAX = 60;
++
++export type LabelMap = Record<string, string>;
++
++// labelsKey namespaces one wallet's labels in AsyncStorage.
++export function labelsKey(walletId: string): string {
++  return `wlwallet.labels.${walletId}`;
++}
++
++// cleanLabel trims, collapses whitespace and control characters, and caps the
++// length. An empty result means "no label".
++export function cleanLabel(raw: string): string {
++  const flat = String(raw ?? '')
++    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
++    .replace(/\s+/g, ' ')
++    .trim();
++  return Array.from(flat).slice(0, LABEL_MAX).join('').trim();
++}
++
++// parseLabels reads a stored map defensively: bad JSON or bad values are
++// dropped, never thrown, so a corrupt entry cannot break the Activity screen.
++export function parseLabels(raw: string | null): LabelMap {
++  if (!raw) return {};
++  let value: unknown;
++  try {
++    value = JSON.parse(raw);
++  } catch {
++    return {};
++  }
++  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
++  const out: LabelMap = {};
++  for (const [id, label] of Object.entries(value as Record<string, unknown>)) {
++    if (!id || typeof label !== 'string') continue;
++    const clean = cleanLabel(label);
++    if (clean) out[id] = clean;
++  }
++  return out;
++}
++
++// withLabel returns a new map with the entry's label set, or removed when the
++// cleaned label is empty.
++export function withLabel(map: LabelMap, entryId: string, raw: string): LabelMap {
++  const next = { ...map };
++  const clean = cleanLabel(raw);
++  if (clean) next[entryId] = clean;
++  else delete next[entryId];
++  return next;
++}
++
++// entryTitle picks a row title: the user's label first, then the note the
++// daemon stored with the payment (send note / invoice memo), then the kind.
++export function entryTitle(
++  label: string | undefined,
++  note: string | undefined,
++  fallback: string,
++): string {
++  return label || note || fallback;
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/sendFit.test.mjs b/apps/rn-wallet-demo/src/wlwallet/sendFit.test.mjs
+new file mode 100644
+index 0000000..a0a7498
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/sendFit.test.mjs
+@@ -0,0 +1,77 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { checkSendFit, amountOverBalance } from './sendFit.ts';
++
++const q = (o) => ({
++  amountSat: 0,
++  expectedFeeSat: 0,
++  feeKnown: true,
++  expectedTotalOutflowSat: 0,
++  totalOutflowKnown: true,
++  ...o,
++});
++
++test('mainnet 2026-10-24 attempt 1: 2,500 + 8 fee vs 2,500 spendable is blocked', () => {
++  const r = checkSendFit(q({ amountSat: 2500, expectedFeeSat: 8, expectedTotalOutflowSat: 2508 }), 2500);
++  assert.equal(r.kind, 'over');
++  assert.equal(r.shortfallSat, 8);
++  assert.equal(r.suggestedMaxSat, 2492);
++});
++
++test('mainnet 2026-10-24 attempt 2: 2,492 + 8 = 2,500 exactly fits', () => {
++  const r = checkSendFit(q({ amountSat: 2492, expectedFeeSat: 8, expectedTotalOutflowSat: 2500 }), 2500);
++  assert.equal(r.kind, 'fits');
++});
++
++test('zero-fee in-Ark payment under the balance fits', () => {
++  assert.equal(checkSendFit(q({ amountSat: 2000, expectedTotalOutflowSat: 2000 }), 5000).kind, 'fits');
++});
++
++test('a total smaller than amount + fee is not trusted', () => {
++  const r = checkSendFit(q({ amountSat: 2500, expectedFeeSat: 8, expectedTotalOutflowSat: 2500 }), 2500);
++  assert.equal(r.kind, 'over');
++  assert.equal(r.totalSat, 2508);
++});
++
++test('unknown fee, amount fits: allowed with a warning and the headroom', () => {
++  const r = checkSendFit(
++    q({ amountSat: 2000, feeKnown: false, totalOutflowKnown: false, expectedTotalOutflowSat: 2000 }),
++    2010,
++  );
++  assert.deepEqual(r, { kind: 'feeUnknown', headroomSat: 10 });
++});
++
++test('unknown fee, amount alone over the balance: blocked, no suggestion', () => {
++  const r = checkSendFit(
++    q({ amountSat: 3000, feeKnown: false, totalOutflowKnown: false, expectedTotalOutflowSat: 3000 }),
++    2500,
++  );
++  assert.equal(r.kind, 'over');
++  assert.equal(r.shortfallSat, 500);
++  assert.equal(r.suggestedMaxSat, null);
++});
++
++test('credit top-up over the balance: blocked, no smaller-invoice guess', () => {
++  const r = checkSendFit(
++    q({ amountSat: 300, expectedFeeSat: 0, creditTopupSat: 1000, expectedTotalOutflowSat: 1000 }),
++    900,
++  );
++  assert.equal(r.kind, 'over');
++  assert.equal(r.suggestedMaxSat, null);
++});
++
++test('balance not loaded yet: balanceUnknown', () => {
++  assert.equal(checkSendFit(q({ amountSat: 1 }), null).kind, 'balanceUnknown');
++});
++
++test('fee alone eats the balance: no positive suggestion', () => {
++  const r = checkSendFit(q({ amountSat: 100, expectedFeeSat: 600, expectedTotalOutflowSat: 700 }), 500);
++  assert.equal(r.kind, 'over');
++  assert.equal(r.suggestedMaxSat, null);
++});
++
++test('amountOverBalance for the on-chain form step', () => {
++  assert.equal(amountOverBalance(2501, 2500), true);
++  assert.equal(amountOverBalance(2500, 2500), false);
++  assert.equal(amountOverBalance(10, null), false);
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/sendFit.ts b/apps/rn-wallet-demo/src/wlwallet/sendFit.ts
+new file mode 100644
+index 0000000..8b82292
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/sendFit.ts
+@@ -0,0 +1,88 @@
++// WLWallet: does a quoted payment fit the spendable balance?
++//
++// Observed on mainnet (2026-10-24): a 2,500 sat invoice quoted an 8 sat fee
++// (total 2,508) against 2,500 spendable. The reference app still offered
++// "Confirm & pay"; the daemon then failed the swap with "insufficient spendable
++// funds". Nothing was lost, but the user was invited to make a payment that
++// could not succeed. This check runs on the quote before Confirm is enabled.
++//
++// expectedTotalOutflowSat is what leaves the spendable (VTXO) balance: for an
++// invoice it is the Ark funding leg (invoice amount + swap fee) plus any credit
++// top-up; for an on-chain send it is amount + fee, or the swept total. Credit
++// the wallet already holds is not part of it, so the comparison is against
++// the spendable balance alone. The daemon stays authoritative: this only stops
++// a payment that cannot fit, it never approves one.
++
++export type SendFitQuote = {
++  amountSat: number;
++  expectedFeeSat: number;
++  feeKnown: boolean;
++  expectedTotalOutflowSat: number;
++  totalOutflowKnown: boolean;
++  creditTopupSat?: number;
++};
++
++export type SendFit =
++  // Total is known and fits.
++  | { kind: 'fits' }
++  // Total (or, with an unknown fee, the amount alone) is over the balance.
++  // suggestedMaxSat is the largest invoice amount that would roughly fit with
++  // the same fee, or null when no useful suggestion exists.
++  | { kind: 'over'; totalSat: number; shortfallSat: number; suggestedMaxSat: number | null }
++  // The amount fits but the fee is not known until the payment starts.
++  | { kind: 'feeUnknown'; headroomSat: number }
++  // The balance has not loaded yet, so nothing can be checked.
++  | { kind: 'balanceUnknown' };
++
++function whole(n: number | undefined | null): number {
++  const v = Number(n ?? 0);
++  return Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0;
++}
++
++export function checkSendFit(
++  quote: SendFitQuote,
++  spendableSat: number | null,
++): SendFit {
++  if (spendableSat === null || !Number.isFinite(spendableSat)) {
++    return { kind: 'balanceUnknown' };
++  }
++  const spendable = whole(spendableSat);
++  const amount = whole(quote.amountSat);
++  const fee = whole(quote.expectedFeeSat);
++  const topup = whole(quote.creditTopupSat);
++  // Never trust a total smaller than the parts the quote itself lists.
++  const total = Math.max(whole(quote.expectedTotalOutflowSat), amount + fee + topup);
++
++  if (!quote.totalOutflowKnown || !quote.feeKnown) {
++    if (amount > spendable) {
++      return {
++        kind: 'over',
++        totalSat: amount,
++        shortfallSat: amount - spendable,
++        suggestedMaxSat: null,
++      };
++    }
++    return { kind: 'feeUnknown', headroomSat: spendable - amount };
++  }
++
++  if (total <= spendable) {
++    return { kind: 'fits' };
++  }
++
++  // A credit top-up changes how the total is built, so a "smaller invoice"
++  // suggestion would be a guess. Only suggest for the plain amount + fee case.
++  const suggested = topup === 0 ? spendable - fee : 0;
++  return {
++    kind: 'over',
++    totalSat: total,
++    shortfallSat: total - spendable,
++    suggestedMaxSat: suggested > 0 ? suggested : null,
++  };
++}
++
++// fitsAmount is the form-step pre-check for an on-chain amount the user typed:
++// the amount alone already over the balance can never be paid.
++export function amountOverBalance(amountSat: number, spendableSat: number | null): boolean {
++  if (spendableSat === null) return false;
++  return whole(amountSat) > whole(spendableSat);
++}

@@ -1,0 +1,111 @@
+diff --git a/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx b/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
+index 535a1c8..79175e4 100644
+--- a/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
++++ b/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
+@@ -165,6 +165,8 @@ export function QuoteReview({
+       expectedTotalOutflowSat: quote.expectedTotalOutflowSat,
+       totalOutflowKnown: quote.totalOutflowKnown,
+       creditTopupSat: quote.creditPreview?.creditTopupSat,
++      creditAppliedSat: quote.creditPreview?.creditAppliedSat,
++      arkFundingSat: quote.creditPreview?.arkFundingSat,
+     },
+     spendableSat,
+   );
+diff --git a/apps/rn-wallet-demo/src/wlwallet/sendFit.test.mjs b/apps/rn-wallet-demo/src/wlwallet/sendFit.test.mjs
+index a0a7498..17ab66c 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/sendFit.test.mjs
++++ b/apps/rn-wallet-demo/src/wlwallet/sendFit.test.mjs
+@@ -60,6 +60,49 @@ test('credit top-up over the balance: blocked, no smaller-invoice guess', () =>
+   assert.equal(r.suggestedMaxSat, null);
+ });
+ 
++test('mainnet 2026-11-30: 993 + 7 on credit with a 1,000 top-up fits 1,000 spendable', () => {
++  const quote = q({
++    amountSat: 993,
++    expectedFeeSat: 7,
++    expectedTotalOutflowSat: 1000,
++    creditAppliedSat: 1000,
++    creditTopupSat: 1000,
++    arkFundingSat: 0,
++  });
++  assert.equal(checkSendFit(quote, 1000).kind, 'fits');
++  const short = checkSendFit(quote, 999);
++  assert.equal(short.kind, 'over');
++  assert.equal(short.totalSat, 1000);
++  assert.equal(short.shortfallSat, 1);
++  assert.equal(short.suggestedMaxSat, null);
++});
++
++test('credit route: a total smaller than Ark funding + top-up is not trusted', () => {
++  const r = checkSendFit(
++    q({ amountSat: 1500, expectedFeeSat: 7, expectedTotalOutflowSat: 1000, creditAppliedSat: 500, creditTopupSat: 1000, arkFundingSat: 1007 }),
++    1500,
++  );
++  assert.equal(r.kind, 'over');
++  assert.equal(r.totalSat, 2007);
++});
++
++test('credit already held (no top-up) covers the invoice: fits on the daemon total', () => {
++  const r = checkSendFit(
++    q({ amountSat: 993, expectedFeeSat: 7, expectedTotalOutflowSat: 0, creditAppliedSat: 1000 }),
++    0,
++  );
++  assert.equal(r.kind, 'fits');
++});
++
++test('all-zero credit preview keeps the amount + fee floor', () => {
++  const r = checkSendFit(
++    q({ amountSat: 2500, expectedFeeSat: 8, expectedTotalOutflowSat: 2500, creditAppliedSat: 0, creditTopupSat: 0, arkFundingSat: 0 }),
++    2500,
++  );
++  assert.equal(r.kind, 'over');
++  assert.equal(r.totalSat, 2508);
++});
++
+ test('balance not loaded yet: balanceUnknown', () => {
+   assert.equal(checkSendFit(q({ amountSat: 1 }), null).kind, 'balanceUnknown');
+ });
+diff --git a/apps/rn-wallet-demo/src/wlwallet/sendFit.ts b/apps/rn-wallet-demo/src/wlwallet/sendFit.ts
+index 8b82292..59d6592 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/sendFit.ts
++++ b/apps/rn-wallet-demo/src/wlwallet/sendFit.ts
+@@ -12,6 +12,13 @@
+ // the wallet already holds is not part of it, so the comparison is against
+ // the spendable balance alone. The daemon stays authoritative: this only stops
+ // a payment that cannot fit, it never approves one.
++//
++// Credit route (mainnet 2026-11-30): a 993 sat invoice + 7 fee quoted rail
++// "credit" with a 1,000 sat credit top-up, Ark funding 0, and a daemon total
++// of 1,000 against 1,000 spendable. The top-up buys the credit that pays the
++// invoice and fee, so amount + fee + top-up (2,000) double-counted and blocked
++// a payment that fits. When credit is used, the parts that leave the spendable
++// balance are the Ark funding leg plus the top-up, not amount + fee.
+ 
+ export type SendFitQuote = {
+   amountSat: number;
+@@ -20,6 +27,10 @@ export type SendFitQuote = {
+   expectedTotalOutflowSat: number;
+   totalOutflowKnown: boolean;
+   creditTopupSat?: number;
++  // From the quote's creditPreview. When credit is applied or topped up, the
++  // invoice amount and fee are paid (at least partly) from credit.
++  creditAppliedSat?: number;
++  arkFundingSat?: number;
+ };
+ 
+ export type SendFit =
+@@ -50,8 +61,12 @@ export function checkSendFit(
+   const amount = whole(quote.amountSat);
+   const fee = whole(quote.expectedFeeSat);
+   const topup = whole(quote.creditTopupSat);
+-  // Never trust a total smaller than the parts the quote itself lists.
+-  const total = Math.max(whole(quote.expectedTotalOutflowSat), amount + fee + topup);
++  const usesCredit = whole(quote.creditAppliedSat) > 0 || topup > 0;
++  // Never trust a total smaller than the parts the quote itself lists. On the
++  // credit route those parts are the Ark funding leg and the top-up; credit
++  // (bought by the top-up or already held) covers the invoice and fee.
++  const parts = usesCredit ? whole(quote.arkFundingSat) + topup : amount + fee;
++  const total = Math.max(whole(quote.expectedTotalOutflowSat), parts);
+ 
+   if (!quote.totalOutflowKnown || !quote.feeKnown) {
+     if (amount > spendable) {

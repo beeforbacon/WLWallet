@@ -1,0 +1,900 @@
+diff --git a/apps/rn-wallet-demo/app.json b/apps/rn-wallet-demo/app.json
+index a9d95c6..7200429 100644
+--- a/apps/rn-wallet-demo/app.json
++++ b/apps/rn-wallet-demo/app.json
+@@ -26,7 +26,14 @@
+     },
+     "plugins": [
+       "./plugins/withAssetStatements",
+-      "expo-font"
++      "expo-font",
++      [
++        "expo-camera",
++        {
++          "cameraPermission": "Used only to scan payment QR codes. Nothing is recorded or stored.",
++          "recordAudioAndroid": false
++        }
++      ]
+     ]
+   }
+ }
+diff --git a/apps/rn-wallet-demo/package.json b/apps/rn-wallet-demo/package.json
+index 76e0b29..ed16078 100644
+--- a/apps/rn-wallet-demo/package.json
++++ b/apps/rn-wallet-demo/package.json
+@@ -9,6 +9,7 @@
+     "@lightninglabs/wavelength-react-native": "workspace:*",
+     "@react-native-async-storage/async-storage": "2.2.0",
+     "expo": "~57.0.30",
++    "expo-camera": "~57.0.6",
+     "expo-clipboard": "~57.0.2",
+     "expo-file-system": "~57.0.7",
+     "expo-font": "~57.0.4",
+diff --git a/apps/rn-wallet-demo/src/WalletApp.tsx b/apps/rn-wallet-demo/src/WalletApp.tsx
+index 050b264..b2cfd28 100644
+--- a/apps/rn-wallet-demo/src/WalletApp.tsx
++++ b/apps/rn-wallet-demo/src/WalletApp.tsx
+@@ -671,6 +671,7 @@ export function WalletApp() {
+           onNavigate={setTab}
+           balanceSat={balanceSat(balance)}
+           creditSat={creditAvailableSat(balance)}
++          network={network}
+         />
+       ) : null}
+       {tab === 'activity' ? <ActivityScreen onNavigate={setTab} /> : null}
+diff --git a/apps/rn-wallet-demo/src/components/ui/Field.tsx b/apps/rn-wallet-demo/src/components/ui/Field.tsx
+index 76ffc65..1f0aa96 100644
+--- a/apps/rn-wallet-demo/src/components/ui/Field.tsx
++++ b/apps/rn-wallet-demo/src/components/ui/Field.tsx
+@@ -1,4 +1,6 @@
+-import { Text, TextInput, View } from 'react-native';
++import { useState } from 'react';
++import { Pressable, Text, TextInput, View } from 'react-native';
++import { Eye, EyeOff } from 'lucide-react-native';
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+@@ -24,6 +26,17 @@ const makeStyles = (p: Palette) => ({
+     paddingHorizontal: 12,
+     paddingVertical: 10,
+   },
++  inputRow: {
++    justifyContent: 'center' as const,
++  },
++  eye: {
++    position: 'absolute' as const,
++    right: 0,
++    padding: 12,
++  },
++  secureInput: {
++    paddingRight: 44,
++  },
+   mono: {
+     fontFamily: fonts.mono,
+     fontSize: 13,
+@@ -57,22 +70,44 @@ export function Field({
+ }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
++  const [revealed, setRevealed] = useState(false);
+ 
+   return (
+     <View style={styles.wrap}>
+       <Text style={styles.label}>{label}</Text>
+-      <TextInput
+-        value={value}
+-        onChangeText={onChange}
+-        placeholder={placeholder}
+-        placeholderTextColor={palette.faint}
+-        secureTextEntry={secure}
+-        keyboardType={numeric ? 'numeric' : 'default'}
+-        editable={!disabled}
+-        autoCapitalize={autoCapitalize}
+-        autoCorrect={false}
+-        style={[styles.input, mono && styles.mono, disabled && styles.disabled]}
+-      />
++      <View style={styles.inputRow}>
++        <TextInput
++          value={value}
++          onChangeText={onChange}
++          placeholder={placeholder}
++          placeholderTextColor={palette.faint}
++          secureTextEntry={secure && !revealed}
++          keyboardType={numeric ? 'numeric' : 'default'}
++          editable={!disabled}
++          autoCapitalize={autoCapitalize}
++          autoCorrect={false}
++          style={[
++            styles.input,
++            mono && styles.mono,
++            disabled && styles.disabled,
++            secure && styles.secureInput,
++          ]}
++        />
++        {secure ? (
++          <Pressable
++            style={styles.eye}
++            onPress={() => setRevealed((r) => !r)}
++            hitSlop={8}
++            accessibilityLabel={revealed ? 'Hide password' : 'Show password'}
++          >
++            {revealed ? (
++              <EyeOff size={18} color={palette.muted} />
++            ) : (
++              <Eye size={18} color={palette.muted} />
++            )}
++          </Pressable>
++        ) : null}
++      </View>
+     </View>
+   );
+ }
+diff --git a/apps/rn-wallet-demo/src/screens/send/QrScanner.tsx b/apps/rn-wallet-demo/src/screens/send/QrScanner.tsx
+new file mode 100644
+index 0000000..e9ff18b
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/screens/send/QrScanner.tsx
+@@ -0,0 +1,79 @@
++import { useRef } from 'react';
++import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
++import { CameraView, useCameraPermissions } from 'expo-camera';
++import { X } from 'lucide-react-native';
++import { PrimaryButton } from '../../components/ui/Button';
++import { parseScan, ScanResult } from '../../wlwallet/scanParse';
++
++// QrScanner is a full-screen camera modal. Camera permission is requested
++// only when the modal opens (the user tapped Scan). One scan is delivered,
++// then the modal is closed by the caller.
++export function QrScanner({
++  open,
++  onScan,
++  onClose,
++}: {
++  open: boolean;
++  onScan: (result: ScanResult) => void;
++  onClose: () => void;
++}) {
++  const [permission, requestPermission] = useCameraPermissions();
++  const handled = useRef(false);
++
++  if (open === false) {
++    handled.current = false;
++  }
++
++  return (
++    <Modal visible={open} animationType="slide" onRequestClose={onClose}>
++      <View style={styles.root}>
++        {permission?.granted ? (
++          <CameraView
++            style={StyleSheet.absoluteFill}
++            facing="back"
++            barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
++            onBarcodeScanned={({ data }) => {
++              if (handled.current) {
++                return;
++              }
++              handled.current = true;
++              onScan(parseScan(data));
++            }}
++          />
++        ) : (
++          <View style={styles.center}>
++            <Text style={styles.msg}>
++              {permission && !permission.canAskAgain
++                ? 'Camera access is blocked. Enable it for this app in Android Settings, or paste the invoice instead.'
++                : 'Camera access is needed to scan a payment QR code.'}
++            </Text>
++            {permission && permission.canAskAgain ? (
++              <PrimaryButton onPress={() => void requestPermission()}>
++                Allow camera
++              </PrimaryButton>
++            ) : null}
++          </View>
++        )}
++        <Pressable
++          style={styles.close}
++          onPress={onClose}
++          hitSlop={12}
++          accessibilityLabel="Close scanner"
++        >
++          <X size={26} color="#fff" />
++        </Pressable>
++        {permission?.granted ? (
++          <Text style={styles.hint}>Point at a Lightning invoice or address QR</Text>
++        ) : null}
++      </View>
++    </Modal>
++  );
++}
++
++const styles = StyleSheet.create({
++  root: { flex: 1, backgroundColor: '#000' },
++  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 20 },
++  msg: { color: '#fff', fontSize: 15, textAlign: 'center' },
++  close: { position: 'absolute', top: 48, right: 20, padding: 8, backgroundColor: 'rgba(0,0,0,0.5)', borderRadius: 24 },
++  hint: { position: 'absolute', bottom: 60, alignSelf: 'center', color: '#fff', fontSize: 14, backgroundColor: 'rgba(0,0,0,0.5)', paddingHorizontal: 12, paddingVertical: 6 },
++});
+diff --git a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+index a19a35e..c613dd2 100644
+--- a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+@@ -1,6 +1,6 @@
+ import { useEffect, useRef, useState } from 'react';
+ import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+-import { AlertTriangle, ArrowRight, Check, Info, Link2, Zap } from 'lucide-react-native';
++import { AlertTriangle, ArrowRight, Check, Info, Link2, ScanLine, Zap } from 'lucide-react-native';
+ import {
+   PrepareSendResult,
+   SendRequest,
+@@ -23,6 +23,9 @@ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { QuoteReview } from './QuoteReview';
++import { QrScanner } from './QrScanner';
++import { checkInvoice } from '../../wlwallet/invoiceCheck';
++import { parseScan } from '../../wlwallet/scanParse';
+ 
+ // nowSeconds is the unix clock the quote countdown compares against.
+ function nowSeconds(): number {
+@@ -191,16 +194,22 @@ export function SendScreen({
+   onNavigate,
+   balanceSat,
+   creditSat,
++  network,
+ }: {
+   onNavigate: (tab: AppTab) => void;
+   balanceSat: number;
+   creditSat: number;
++  network: string;
+ }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+   const { prepare } = useWalletPrepareSend();
+   const { sendPrepared, sendPending } = useWalletSend();
+   const [dest, setDest] = useState('');
++  const [scanning, setScanning] = useState(false);
++  // scanNote is a one-line message about the last scan (unsupported code, or a
++  // bitcoin: URI amount the user must type themselves). Cleared on edit.
++  const [scanNote, setScanNote] = useState('');
+   const [amount, setAmount] = useState('');
+   const [sweepAll, setSweepAll] = useState(false);
+   const [note, setNote] = useState('');
+@@ -224,10 +233,26 @@ export function SendScreen({
+   const isAddress = destination.kind === 'address';
+   const isAmountlessInvoice =
+     isInvoice && destination.amount.status === 'amountless';
++  // WLWallet: local pre-check (checksum, network match, expiry) of anything
++  // pasted or scanned as an invoice. The quote remains authoritative.
++  const invoiceCheck = isInvoice
++    ? checkInvoice(
++        dest,
++        network,
++        destination.amount.status === 'known' ? destination.amount.sat : null,
++        nowSeconds(),
++      )
++    : null;
++  const invoiceBad = invoiceCheck !== null && !invoiceCheck.ok;
++  // WLWallet: formats this wallet cannot pay (LNURL, Lightning address,
++  // BOLT-12, web links) would otherwise be classified as an on-chain address.
++  const typedParse = parseScan(dest);
++  const unsupportedReason =
++    typedParse.kind === 'unsupported' ? typedParse.reason : '';
+   // The daemon ignores amountSat on the invoice path and currently rejects an
+   // amountless invoice outright, so an invoice never asks for an amount. An
+   // address does unless it is sweeping everything.
+-  const needsAmount = isAddress && !sweepAll;
++  const needsAmount = isAddress && !sweepAll && parseScan(dest).kind !== 'unsupported';
+   const amountReady =
+     !needsAmount || (Number.isInteger(Number(amount)) && Number(amount) > 0);
+   // The sweep path has nothing to send when the balance is zero.
+@@ -235,6 +260,8 @@ export function SendScreen({
+   const canContinue =
+     destination.kind !== 'empty' &&
+     !isAmountlessInvoice &&
++    !invoiceBad &&
++    !unsupportedReason &&
+     amountReady &&
+     sweepReady &&
+     !quoting;
+@@ -495,7 +522,7 @@ export function SendScreen({
+                 Lightning
+               </Text>
+             </View>
+-          ) : isAddress ? (
++          ) : isAddress && !unsupportedReason ? (
+             <View style={[styles.pill, styles.pillAddress]}>
+               <Link2 size={11} color={palette.warn} />
+               <Text style={[styles.pillText, { color: palette.warn }]}>
+@@ -509,7 +536,10 @@ export function SendScreen({
+             <Text style={styles.eyebrow}>Invoice or address</Text>
+             <TextInput
+               value={dest}
+-              onChangeText={setDest}
++              onChangeText={(t) => {
++                setDest(t);
++                setScanNote('');
++              }}
+               multiline
+               placeholder="lnbc… or tb1q…"
+               placeholderTextColor={palette.faint}
+@@ -518,6 +548,26 @@ export function SendScreen({
+               style={styles.destInput}
+             />
+           </View>
++          <GhostButton icon={ScanLine} onPress={() => setScanning(true)}>
++            Scan QR
++          </GhostButton>
++          <QrScanner
++            open={scanning}
++            onClose={() => setScanning(false)}
++            onScan={(r) => {
++              setScanning(false);
++              if (r.kind === 'unsupported') {
++                setScanNote(r.reason);
++                return;
++              }
++              setDest(r.text);
++              setScanNote(
++                r.kind === 'address' && r.uriAmountBtc
++                  ? `The QR code requested ${r.uriAmountBtc} BTC. Amounts are not filled in automatically: check it and type it below.`
++                  : '',
++              );
++            }}
++          />
+ 
+           {isInvoice && destination.amount.status === 'known' ? (
+             <View style={styles.hint}>
+@@ -538,6 +588,41 @@ export function SendScreen({
+             </View>
+           ) : null}
+ 
++          {unsupportedReason && unsupportedReason !== scanNote ? (
++            <View style={styles.notice}>
++              <AlertTriangle size={14} color={palette.warn} style={{ marginTop: 2 }} />
++              <Text style={styles.noticeText}>{unsupportedReason}</Text>
++            </View>
++          ) : null}
++
++          {scanNote ? (
++            <View style={styles.notice}>
++              <AlertTriangle size={14} color={palette.warn} style={{ marginTop: 2 }} />
++              <Text style={styles.noticeText}>{scanNote}</Text>
++            </View>
++          ) : null}
++
++          {invoiceCheck && invoiceCheck.ok ? (
++            <View style={styles.hint}>
++              <Check size={14} color={palette.orange} style={{ marginTop: 2 }} />
++              <Text style={styles.hintText}>
++                Valid {invoiceCheck.network} invoice
++                {invoiceCheck.amountSat !== null
++                  ? ` for ${formatSats(invoiceCheck.amountSat)} sats`
++                  : ''}
++                . Expires in {Math.max(1, Math.round(invoiceCheck.secondsLeft / 60))} min.
++                Tap Continue to get a quote, then confirm to pay.
++              </Text>
++            </View>
++          ) : null}
++
++          {invoiceCheck && !invoiceCheck.ok ? (
++            <View style={styles.notice}>
++              <AlertTriangle size={14} color={palette.warn} style={{ marginTop: 2 }} />
++              <Text style={styles.noticeText}>{invoiceCheck.reason}</Text>
++            </View>
++          ) : null}
++
+           {isAmountlessInvoice ? (
+             <View style={styles.notice}>
+               <AlertTriangle size={14} color={palette.warn} style={{ marginTop: 2 }} />
+@@ -548,7 +633,7 @@ export function SendScreen({
+             </View>
+           ) : null}
+ 
+-          {isAddress ? (
++          {isAddress && !unsupportedReason ? (
+             <ToggleRow
+               title="Send max"
+               subtitle="Sweep the full spendable balance"
+diff --git a/apps/rn-wallet-demo/src/wlwallet/invoiceCheck.test.mjs b/apps/rn-wallet-demo/src/wlwallet/invoiceCheck.test.mjs
+new file mode 100644
+index 0000000..2e959ed
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/invoiceCheck.test.mjs
+@@ -0,0 +1,76 @@
++// Run from apps/rn-wallet-demo:
++//   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/invoiceCheck.test.mjs
++// Vectors are from the BOLT-11 spec (lightning/bolts 11-payment-encoding.md).
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { checkInvoice } from './invoiceCheck.ts';
++
++const T0 = 1496314658; // timestamp used by the spec examples
++
++const COFFEE = // 2500u, expiry 60 s
++  'lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85fkpmdla2087ne0xh8nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh';
++const DONATION = // amountless, default expiry 3600
++  'lnbc1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5kgetjypeh2ursdae8g6twvus8g6rfwvs8qun0dfjkxaq9qrsgq357wnc5r2ueh7ck6q93dj32dlqnls087fxdwk8qakdyafkq3yap9us6v52vjjsrvywa6rt52cm9r9zqt8r2t7mlcwspyetp5h2tztugp9lfyql';
++const TESTNET = // lntb (testnet), 20m
++  'lntb20m1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygshp58yjmdan79s6qqdhdzgynm4zwqd5d7xmw5fk98klysy043l2ahrqspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqfpp3x9et2e20v6pu37c5d9vax37wxq72un989qrsgqdj545axuxtnfemtpwkc45hx9d2ft7x04mt8q7y6t0k2dge9e7h8kpy9p34ytyslj3yu569aalz2xdk8xkd7ltxqld94u8h2esmsmacgpghe9k8';
++const BAD_CHECKSUM =
++  'lnbc2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpquwpc4curk03c9wlrswe78q4eyqc7d8d0xqzpuyk0sg5g70me25alkluzd2x62aysf2pyy8edtjeevuv4p2d5p76r4zkmneet7uvyakky2zr4cusd45tftc9c5fh0nnqpnl2jfll544esqchsrnt';
++const MIXED_CASE =
++  'LNBC2500u1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpquwpc4curk03c9wlrswe78q4eyqc7d8d0xqzpuyk0sg5g70me25alkluzd2x62aysf2pyy8edtjeevuv4p2d5p76r4zkmneet7uvyakky2zr4cusd45tftc9c5fh0nnqpnl2jfll544esqchsrny';
++const TOO_SHORT =
++  'lnbc1pvjluezpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5kgetjypeh2ursdae8g6na6hlh';
++
++test('valid mainnet invoice passes on a mainnet wallet', () => {
++  const r = checkInvoice(COFFEE, 'mainnet', 250000, T0 + 10);
++  assert.equal(r.ok, true);
++  assert.equal(r.network, 'mainnet');
++  assert.equal(r.expiresAtUnix, T0 + 60);
++  assert.equal(r.secondsLeft, 50);
++  assert.equal(r.amountSat, 250000);
++});
++
++test('expiry tag (x) is read, and an expired invoice is rejected', () => {
++  const r = checkInvoice(COFFEE, 'mainnet', 250000, T0 + 61);
++  assert.equal(r.ok, false);
++  assert.match(r.reason, /expired/i);
++});
++
++test('default 3600 s expiry applies when no x tag', () => {
++  const ok = checkInvoice(DONATION, 'mainnet', null, T0 + 3599);
++  assert.equal(ok.ok, true);
++  assert.equal(ok.expiresAtUnix, T0 + 3600);
++  assert.equal(checkInvoice(DONATION, 'mainnet', null, T0 + 3600).ok, false);
++});
++
++test('network mismatch is rejected with a clear reason', () => {
++  const r = checkInvoice(COFFEE, 'signet', 250000, T0 + 10);
++  assert.equal(r.ok, false);
++  assert.match(r.reason, /mainnet invoice.*signet/i);
++});
++
++test('testnet (lntb) invoice maps to testnet, not signet', () => {
++  assert.equal(checkInvoice(TESTNET, 'testnet', 2000000, T0 + 10).ok, true);
++  assert.equal(checkInvoice(TESTNET, 'signet', 2000000, T0 + 10).ok, false);
++});
++
++test('spec invalid vectors: bad checksum, mixed case, too short', () => {
++  assert.match(checkInvoice(BAD_CHECKSUM, 'mainnet', null, T0 + 1).reason, /checksum/i);
++  assert.match(checkInvoice(MIXED_CASE, 'mainnet', null, T0 + 1).reason, /case/i);
++  assert.equal(checkInvoice(TOO_SHORT, 'mainnet', null, T0 + 1).ok, false);
++});
++
++test('lightning: prefix and upper-case QR form are accepted', () => {
++  assert.equal(checkInvoice('lightning:' + COFFEE, 'mainnet', null, T0 + 10).ok, true);
++  assert.equal(checkInvoice(COFFEE.toUpperCase(), 'mainnet', null, T0 + 10).ok, true);
++});
++
++test('a single flipped character is caught by the checksum', () => {
++  const i = 100;
++  const flipped = COFFEE.slice(0, i) + (COFFEE[i] === 'q' ? 'p' : 'q') + COFFEE.slice(i + 1);
++  assert.equal(checkInvoice(flipped, 'mainnet', null, T0 + 10).ok, false);
++});
++
++test('garbage is rejected', () => {
++  assert.equal(checkInvoice('hello', 'mainnet', null, T0).ok, false);
++  assert.equal(checkInvoice('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4', 'mainnet', null, T0).ok, false);
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/invoiceCheck.ts b/apps/rn-wallet-demo/src/wlwallet/invoiceCheck.ts
+new file mode 100644
+index 0000000..a0066b5
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/invoiceCheck.ts
+@@ -0,0 +1,121 @@
++// WLWallet add-on: local sanity check of a BOLT-11 invoice before quoting.
++// Pure functions, no dependencies. This is a pre-check only: the daemon's
++// prepareSend quote stays authoritative for whether the payment can be made.
++
++const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
++const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
++
++export type WalletNetwork = 'mainnet' | 'signet' | 'testnet' | 'regtest' | string;
++
++export type InvoiceCheck =
++  | {
++      ok: true;
++      network: string;
++      amountSat: number | null; // null = amountless or not shown as whole sats
++      expiresAtUnix: number;
++      secondsLeft: number;
++    }
++  | { ok: false; reason: string };
++
++// HRP network prefix -> wallet network name.
++const HRP_NETWORK: Record<string, string> = {
++  bc: 'mainnet',
++  tbs: 'signet',
++  tb: 'testnet',
++  bcrt: 'regtest',
++};
++
++function polymod(values: number[]): number {
++  let chk = 1;
++  for (const v of values) {
++    const top = chk >>> 25;
++    chk = ((chk & 0x1ffffff) << 5) ^ v;
++    for (let i = 0; i < 5; i++) {
++      if ((top >>> i) & 1) {
++        chk ^= GEN[i];
++      }
++    }
++  }
++  return chk >>> 0;
++}
++
++function hrpExpand(hrp: string): number[] {
++  const out: number[] = [];
++  for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) >>> 5);
++  out.push(0);
++  for (let i = 0; i < hrp.length; i++) out.push(hrp.charCodeAt(i) & 31);
++  return out;
++}
++
++// amountSat is passed in from the SDK's classifyDestination so the amount rules
++// live in one place.
++export function checkInvoice(
++  raw: string,
++  walletNetwork: WalletNetwork,
++  amountSat: number | null,
++  nowUnix: number,
++): InvoiceCheck {
++  let s = raw.trim();
++  if (/^lightning:/i.test(s)) s = s.slice('lightning:'.length);
++  if (s !== s.toLowerCase() && s !== s.toUpperCase()) {
++    return { ok: false, reason: 'Invoice has mixed upper and lower case, so it is corrupted.' };
++  }
++  s = s.toLowerCase();
++
++  const sep = s.lastIndexOf('1');
++  if (sep < 1 || s.length - sep - 1 < 6 + 7 + 104) {
++    return { ok: false, reason: 'This does not look like a complete Lightning invoice.' };
++  }
++  const hrp = s.slice(0, sep);
++  const m = /^ln(bcrt|tbs|bc|tb)/.exec(hrp);
++  if (!m) {
++    return { ok: false, reason: 'Not a Lightning invoice.' };
++  }
++  const invoiceNetwork = HRP_NETWORK[m[1]];
++
++  const data: number[] = [];
++  for (const ch of s.slice(sep + 1)) {
++    const v = CHARSET.indexOf(ch);
++    if (v < 0) {
++      return { ok: false, reason: 'Invoice contains invalid characters. Rescan or paste it again.' };
++    }
++    data.push(v);
++  }
++  if (polymod([...hrpExpand(hrp), ...data]) !== 1) {
++    return { ok: false, reason: 'Invoice checksum failed. It was misread or is damaged; rescan it.' };
++  }
++
++  if (invoiceNetwork !== walletNetwork) {
++    return {
++      ok: false,
++      reason: `This is a ${invoiceNetwork} invoice but the open wallet is ${walletNetwork}. It cannot be paid from this wallet.`,
++    };
++  }
++
++  // Payload words exclude the 6 checksum words. First 7 words = 35-bit
++  // timestamp; the last 104 words are the signature + recovery id.
++  const payload = data.slice(0, data.length - 6);
++  let ts = 0;
++  for (let i = 0; i < 7; i++) ts = ts * 32 + payload[i];
++  let expirySec = 3600; // BOLT-11 default
++  let i = 7;
++  const end = payload.length - 104;
++  while (i + 3 <= end) {
++    const type = payload[i];
++    const len = payload[i + 1] * 32 + payload[i + 2];
++    if (i + 3 + len > end) break;
++    if (type === 6) {
++      let v = 0;
++      for (let k = 0; k < len; k++) v = v * 32 + payload[i + 3 + k];
++      expirySec = v;
++    }
++    i += 3 + len;
++  }
++  const expiresAtUnix = ts + expirySec;
++  const secondsLeft = expiresAtUnix - nowUnix;
++  if (secondsLeft <= 0) {
++    return { ok: false, reason: 'This invoice has expired. Ask the receiver for a new one.' };
++  }
++
++  return { ok: true, network: invoiceNetwork, amountSat, expiresAtUnix, secondsLeft };
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/scanParse.test.mjs b/apps/rn-wallet-demo/src/wlwallet/scanParse.test.mjs
+new file mode 100644
+index 0000000..c935e0a
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/scanParse.test.mjs
+@@ -0,0 +1,47 @@
++// Run from apps/rn-wallet-demo:
++//   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/scanParse.test.mjs
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { parseScan } from './scanParse.ts';
++
++const INV = 'lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85fkpmdla2087ne0xh8nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh';
++const ADDR = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
++
++test('plain invoice and uppercase QR invoice', () => {
++  assert.deepEqual(parseScan(INV), { kind: 'invoice', text: INV });
++  assert.equal(parseScan(INV.toUpperCase()).kind, 'invoice');
++  assert.equal(parseScan('  ' + INV + '\n').text, INV);
++});
++
++test('lightning: prefix, any case, with or without //', () => {
++  assert.equal(parseScan('lightning:' + INV).text, INV);
++  assert.equal(parseScan('LIGHTNING:' + INV.toUpperCase()).text, INV.toUpperCase());
++  assert.equal(parseScan('lightning://' + INV).text, INV);
++});
++
++test('unified BIP-21 QR prefers the Lightning invoice', () => {
++  const r = parseScan(`bitcoin:${ADDR}?amount=0.0025&lightning=${INV}`);
++  assert.deepEqual(r, { kind: 'invoice', text: INV });
++  const up = parseScan(`BITCOIN:${ADDR.toUpperCase()}?AMOUNT=0.0025&LIGHTNING=${INV.toUpperCase()}`);
++  assert.equal(up.kind, 'invoice');
++  assert.equal(up.text, INV.toUpperCase());
++});
++
++test('bitcoin: URI without lightning gives the address and reports the amount', () => {
++  assert.deepEqual(parseScan(`bitcoin:${ADDR}?amount=0.001&label=x`), { kind: 'address', text: ADDR, uriAmountBtc: '0.001' });
++  assert.deepEqual(parseScan(`bitcoin:${ADDR}`), { kind: 'address', text: ADDR, uriAmountBtc: null });
++});
++
++test('unsupported formats are flagged, not treated as addresses', () => {
++  assert.equal(parseScan('lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserxfq5fns').kind, 'unsupported');
++  assert.equal(parseScan('lightning:LNURL1DP68GURN8GHJ7').kind, 'unsupported');
++  assert.equal(parseScan('lnurlp://pay.example.com/abc').kind, 'unsupported');
++  assert.equal(parseScan('satoshi@example.com').kind, 'unsupported');
++  assert.equal(parseScan('lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrc').kind, 'unsupported');
++  assert.equal(parseScan('https://example.com/pay').kind, 'unsupported');
++});
++
++test('anything else passes through as text', () => {
++  assert.deepEqual(parseScan(ADDR), { kind: 'text', text: ADDR });
++  assert.deepEqual(parseScan('hello'), { kind: 'text', text: 'hello' });
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/scanParse.ts b/apps/rn-wallet-demo/src/wlwallet/scanParse.ts
+new file mode 100644
+index 0000000..5ae2d97
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/scanParse.ts
+@@ -0,0 +1,82 @@
++// WLWallet add-on: turn a scanned QR payload into a send destination.
++// Pure function, no dependencies. It never sends anything: the result only
++// fills the Send field, and the user still reviews the quote and confirms.
++//
++// Rules (sources: BOLT-11 "Encoding Overview" for the lightning: prefix and the
++// BIP-21 `lightning=` key; BIP-21 for bitcoin: URIs):
++// - lightning:<invoice>            -> the invoice
++// - bitcoin:<addr>?lightning=<inv> -> the invoice (unified QR: Lightning first)
++// - bitcoin:<addr>[?amount=..]     -> the address (amount is NOT applied; the
++//                                     user types it, and we say so)
++// - LNURL, Lightning address, BOLT-12 offer -> unsupported, with a reason
++// - anything else                  -> passed through as text (the Send screen's
++//                                     own checks decide)
++
++export type ScanResult =
++  | { kind: 'invoice'; text: string }
++  | { kind: 'address'; text: string; uriAmountBtc: string | null }
++  | { kind: 'unsupported'; text: string; reason: string }
++  | { kind: 'text'; text: string };
++
++function queryParam(query: string, key: string): string | null {
++  for (const part of query.split('&')) {
++    const eq = part.indexOf('=');
++    const k = (eq < 0 ? part : part.slice(0, eq)).toLowerCase();
++    if (k === key) {
++      const v = eq < 0 ? '' : part.slice(eq + 1);
++      try {
++        return decodeURIComponent(v);
++      } catch {
++        return v;
++      }
++    }
++  }
++  return null;
++}
++
++function unsupported(s: string): ScanResult | null {
++  const lower = s.toLowerCase();
++  if (lower.startsWith('lnurl') || /^lnurl[pwc]:/.test(lower) || lower.startsWith('keyauth:')) {
++    return { kind: 'unsupported', text: s, reason: 'This is an LNURL code. This wallet cannot pay LNURL yet. Ask the receiver for a Lightning invoice instead.' };
++  }
++  if (lower.startsWith('lno1')) {
++    return { kind: 'unsupported', text: s, reason: 'This is a BOLT-12 offer. This wallet cannot pay offers yet. Ask the receiver for a Lightning invoice instead.' };
++  }
++  if (lower.startsWith('lni1') || lower.startsWith('lnr1')) {
++    return { kind: 'unsupported', text: s, reason: 'This is a BOLT-12 code this wallet cannot pay. Ask the receiver for a Lightning invoice instead.' };
++  }
++  if (/^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(s)) {
++    return { kind: 'unsupported', text: s, reason: 'This is a Lightning address. This wallet cannot pay Lightning addresses yet. Ask the receiver for a Lightning invoice instead.' };
++  }
++  if (/^https?:\/\//i.test(s)) {
++    return { kind: 'unsupported', text: s, reason: 'This QR code is a web link, not a payment request.' };
++  }
++  return null;
++}
++
++export function parseScan(raw: string): ScanResult {
++  let s = raw.trim();
++
++  if (/^lightning:/i.test(s)) {
++    s = s.slice('lightning:'.length).replace(/^\/\//, '').trim();
++    return unsupported(s) ?? { kind: 'invoice', text: s };
++  }
++
++  if (/^bitcoin:/i.test(s)) {
++    const body = s.slice('bitcoin:'.length).replace(/^\/\//, '');
++    const q = body.indexOf('?');
++    const addr = (q < 0 ? body : body.slice(0, q)).trim();
++    const query = q < 0 ? '' : body.slice(q + 1);
++    const ln = queryParam(query, 'lightning');
++    if (ln) {
++      const inv = ln.trim();
++      return unsupported(inv) ?? { kind: 'invoice', text: inv };
++    }
++    return { kind: 'address', text: addr, uriAmountBtc: queryParam(query, 'amount') };
++  }
++
++  const u = unsupported(s);
++  if (u) return u;
++  if (/^ln(bcrt|tbs|bc|tb)[0-9a-z]*1/i.test(s)) return { kind: 'invoice', text: s };
++  return { kind: 'text', text: s };
++}
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index d77ca0f..5b52d30 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -153,6 +153,9 @@ importers:
+       expo:
+         specifier: ~57.0.30
+         version: 57.0.30(@babel/core@7.29.7)(@expo/dom-webview@57.0.0)(react-dom@19.2.7(react@19.2.3))(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3)(typescript@6.0.3)
++      expo-camera:
++        specifier: ~57.0.6
++        version: 57.0.6(@types/emscripten@1.41.6)(expo@57.0.30)(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3)
+       expo-clipboard:
+         specifier: ~57.0.2
+         version: 57.0.2(expo@57.0.30)(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3)
+@@ -2455,6 +2458,9 @@ packages:
+   '@types/debug@4.1.13':
+     resolution: {integrity: sha512-KSVgmQmzMwPlmtljOomayoR89W4FynCAi3E8PPs7vmDVPe84hT+vGPKkJfThkmXs0x0jAaa9U8uW8bbfyS2fWw==}
+ 
++  '@types/emscripten@1.41.6':
++    resolution: {integrity: sha512-uN+9i8bFT5CUcZfyIEYDrSueACEyKGbUs5kC/72DGlZZoinh84sJfVV0i8UOJD1asdzkvLPBRrKs41kZ8MdEXg==}
++
+   '@types/estree-jsx@1.0.5':
+     resolution: {integrity: sha512-52CcUVNFyfb1A2ALocQw/Dd1BQFNmSdkuC3BkZ6iqhdMfQz7JWOFRuJFloOzjk+6WijU56m9oKXFAXc7o3Towg==}
+ 
+@@ -2778,6 +2784,9 @@ packages:
+     resolution: {integrity: sha512-BLrgEcRTwX2o6gGxGOCNyMvGSp35YofuYzw9h1IMTRmKqttAZZVU67bdb9Pr2vUHA8+j3i2tJfjO6C6+4myGTA==}
+     engines: {node: 18 || 20 || >=22}
+ 
++  barcode-detector@3.2.3:
++    resolution: {integrity: sha512-PLinpWGiOQoQH4X+YObWZ6iXeffXKDM3d4vnOD86481SvukIfvkf7jEE/tud9oI4HTDxtDdlHaFilA5Kn7Xa7A==}
++
+   base64-js@1.5.1:
+     resolution: {integrity: sha512-AKpaYlHn8t4SVbOHCy+b5+KKgvR4vrsD8vbvrbiQJps7fKDTkjkDry6ji0rUJjC0kzbNePLwzxq8iypo41qeWA==}
+ 
+@@ -3461,6 +3470,17 @@ packages:
+       react: '*'
+       react-native: '*'
+ 
++  expo-camera@57.0.6:
++    resolution: {integrity: sha512-eswB77bOzQ2OEvll/hV5VnzywaICFnYF21HIwcyokebFcSTSMfGQk8+VW06DRec9JnWuRExs0QXlfxyMPjS6KQ==}
++    peerDependencies:
++      expo: '*'
++      react: '*'
++      react-native: '*'
++      react-native-web: '*'
++    peerDependenciesMeta:
++      react-native-web:
++        optional: true
++
+   expo-clipboard@57.0.2:
+     resolution: {integrity: sha512-VB4Au8X/RbvJKUtJk+87vdtveWSNEa5RzY3ooeO6VNF7Rd49RbQXZOu3/TfEW9p7mU8TCfyTvjyCiAUwSoSJ4w==}
+     peerDependencies:
+@@ -5194,6 +5214,10 @@ packages:
+     engines: {node: '>=16'}
+     hasBin: true
+ 
++  tagged-tag@1.0.0:
++    resolution: {integrity: sha512-yEFYrVhod+hdNyx7g5Bnkkb0G6si8HJurOoOEgC8B/O0uXLHlaey/65KRv6cuWBNhBgHKAROVpc7QyYqE5gFng==}
++    engines: {node: '>=20'}
++
+   tailwindcss@4.3.1:
+     resolution: {integrity: sha512-hk+TB1m+K8CYNrP6rjQaq/Y+4Zylwpa87mLYBKCunwnnQ9p+fHb7kmSfGqyEJoxF/O6CDyABWVFEafNSYKll+Q==}
+ 
+@@ -5286,6 +5310,10 @@ packages:
+     resolution: {integrity: sha512-Ne2YiiGN8bmrmJJEuTWTLJR32nh/JdL1+PSicowtNb0WFpn59GK8/lfD61bVtzguz7b3PBt74nxpv/Pw5po5Rg==}
+     engines: {node: '>=8'}
+ 
++  type-fest@5.10.0:
++    resolution: {integrity: sha512-NoSdpq/WEiAg5sjmBkmV/hfxv6HJH4NqPNrqjtSO5CwRmpsDfaf4begxW34KdJykH/l1yHtwBWQkCRdoXO8mPA==}
++    engines: {node: '>=20'}
++
+   typesafe-path@0.2.2:
+     resolution: {integrity: sha512-OJabfkAg1WLZSqJAJ0Z6Sdt3utnbzr/jh+NAHoyWHJe8CMSy79Gm085094M9nvTPy22KzTVn5Zq5mbapCI/hPA==}
+ 
+@@ -5830,6 +5858,11 @@ packages:
+   zwitch@2.0.4:
+     resolution: {integrity: sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A==}
+ 
++  zxing-wasm@3.1.6:
++    resolution: {integrity: sha512-mU7UNuvl+hOT+nlSOQTMHZ2tM8lRMsbjDIp5IO/+HmBl/FOq77q0OSZPJ3cm42A9c1MKU6Uve67FiGdkhsrT9g==}
++    peerDependencies:
++      '@types/emscripten': '>=1.39.6'
++
+ snapshots:
+ 
+   '@andrewbranch/untar.js@1.0.3': {}
+@@ -8044,6 +8077,8 @@ snapshots:
+     dependencies:
+       '@types/ms': 2.1.0
+ 
++  '@types/emscripten@1.41.6': {}
++
+   '@types/estree-jsx@1.0.5':
+     dependencies:
+       '@types/estree': 1.0.9
+@@ -8507,6 +8542,12 @@ snapshots:
+ 
+   balanced-match@4.0.4: {}
+ 
++  barcode-detector@3.2.3(@types/emscripten@1.41.6):
++    dependencies:
++      zxing-wasm: 3.1.6(@types/emscripten@1.41.6)
++    transitivePeerDependencies:
++      - '@types/emscripten'
++
+   base64-js@1.5.1: {}
+ 
+   baseline-browser-mapping@2.10.40: {}
+@@ -9230,6 +9271,15 @@ snapshots:
+       - supports-color
+       - typescript
+ 
++  expo-camera@57.0.6(@types/emscripten@1.41.6)(expo@57.0.30)(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3):
++    dependencies:
++      barcode-detector: 3.2.3(@types/emscripten@1.41.6)
++      expo: 57.0.30(@babel/core@7.29.7)(@expo/dom-webview@57.0.0)(react-dom@19.2.7(react@19.2.3))(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3)(typescript@6.0.3)
++      react: 19.2.3
++      react-native: 0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3)
++    transitivePeerDependencies:
++      - '@types/emscripten'
++
+   expo-clipboard@57.0.2(expo@57.0.30)(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3):
+     dependencies:
+       expo: 57.0.30(@babel/core@7.29.7)(@expo/dom-webview@57.0.0)(react-dom@19.2.7(react@19.2.3))(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3)(typescript@6.0.3)
+@@ -11648,6 +11698,8 @@ snapshots:
+       picocolors: 1.1.1
+       sax: 1.6.0
+ 
++  tagged-tag@1.0.0: {}
++
+   tailwindcss@4.3.1: {}
+ 
+   tapable@2.3.3: {}
+@@ -11720,6 +11772,10 @@ snapshots:
+ 
+   type-fest@0.7.1: {}
+ 
++  type-fest@5.10.0:
++    dependencies:
++      tagged-tag: 1.0.0
++
+   typesafe-path@0.2.2: {}
+ 
+   typescript-auto-import-cache@0.3.6:
+@@ -12142,3 +12198,8 @@ snapshots:
+   zod@4.4.3: {}
+ 
+   zwitch@2.0.4: {}
++
++  zxing-wasm@3.1.6(@types/emscripten@1.41.6):
++    dependencies:
++      '@types/emscripten': 1.41.6
++      type-fest: 5.10.0

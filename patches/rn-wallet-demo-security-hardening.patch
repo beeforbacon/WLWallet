@@ -1,0 +1,1741 @@
+diff --git a/apps/rn-wallet-demo/app.json b/apps/rn-wallet-demo/app.json
+index 70bba3e..4730728 100644
+--- a/apps/rn-wallet-demo/app.json
++++ b/apps/rn-wallet-demo/app.json
+@@ -23,7 +23,9 @@
+       "allowBackup": false,
+       "blockedPermissions": [
+         "android.permission.READ_EXTERNAL_STORAGE",
+-        "android.permission.READ_MEDIA_IMAGES"
++        "android.permission.READ_MEDIA_IMAGES",
++        "android.permission.SYSTEM_ALERT_WINDOW",
++        "android.permission.WRITE_EXTERNAL_STORAGE"
+       ]
+     },
+     "web": {
+@@ -32,6 +34,7 @@
+     "plugins": [
+       "./plugins/withAssetStatements",
+       "./plugins/withUnsignedRelease",
++      "./plugins/withAndroidSecurity",
+       "expo-font",
+       [
+         "expo-camera",
+diff --git a/apps/rn-wallet-demo/plugins/withAndroidSecurity.js b/apps/rn-wallet-demo/plugins/withAndroidSecurity.js
+new file mode 100644
+index 0000000..3876d1c
+--- /dev/null
++++ b/apps/rn-wallet-demo/plugins/withAndroidSecurity.js
+@@ -0,0 +1,87 @@
++// WLWallet: Android custody hardening for the generated manifest & backup XML.
++//
++// 1. Disables Android 12+ (API 31+) device-to-device (D2D) transfer as well as
++//    cloud backup via android:dataExtractionRules. Setting only
++//    android:allowBackup="false" does NOT block USB / Quick Switch D2D transfers
++//    on Android 12+, which would copy SQLite wallet DBs and AsyncStorage while
++//    leaving Keystore keys behind.
++// 2. Also attaches android:fullBackupContent with the same exclusions for API < 31.
++// 3. Sets android:usesCleartextTraffic="false" on the main manifest so release
++//    builds refuse cleartext HTTP even on Android 7-8 (API 24-27). Debug builds
++//    still override this via android/app/src/debug/AndroidManifest.xml (which
++//    carries tools:replace="android:usesCleartextTraffic") so Metro works.
++const fs = require('fs');
++const path = require('path');
++const {
++  AndroidConfig,
++  withAndroidManifest,
++  withDangerousMod,
++} = require('expo/config-plugins');
++
++const DATA_EXTRACTION_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
++<data-extraction-rules>
++  <cloud-backup>
++    <exclude domain="root" path="." />
++    <exclude domain="file" path="." />
++    <exclude domain="database" path="." />
++    <exclude domain="sharedpref" path="." />
++    <exclude domain="external" path="." />
++  </cloud-backup>
++  <device-transfer>
++    <exclude domain="root" path="." />
++    <exclude domain="file" path="." />
++    <exclude domain="database" path="." />
++    <exclude domain="sharedpref" path="." />
++    <exclude domain="external" path="." />
++  </device-transfer>
++</data-extraction-rules>
++`;
++
++const FULL_BACKUP_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
++<full-backup-content>
++  <exclude domain="root" path="." />
++  <exclude domain="file" path="." />
++  <exclude domain="database" path="." />
++  <exclude domain="sharedpref" path="." />
++  <exclude domain="external" path="." />
++</full-backup-content>
++`;
++
++module.exports = function withAndroidSecurity(config) {
++  config = withDangerousMod(config, [
++    'android',
++    async (cfg) => {
++      const xmlDir = path.join(
++        cfg.modRequest.platformProjectRoot,
++        'app',
++        'src',
++        'main',
++        'res',
++        'xml',
++      );
++      fs.mkdirSync(xmlDir, { recursive: true });
++      fs.writeFileSync(
++        path.join(xmlDir, 'wlwallet_data_extraction_rules.xml'),
++        DATA_EXTRACTION_RULES_XML,
++        'utf8',
++      );
++      fs.writeFileSync(
++        path.join(xmlDir, 'wlwallet_backup_rules.xml'),
++        FULL_BACKUP_RULES_XML,
++        'utf8',
++      );
++      return cfg;
++    },
++  ]);
++
++  return withAndroidManifest(config, (cfg) => {
++    const app = AndroidConfig.Manifest.getMainApplicationOrThrow(
++      cfg.modResults,
++    );
++    app.$['android:allowBackup'] = 'false';
++    app.$['android:fullBackupContent'] = '@xml/wlwallet_backup_rules';
++    app.$['android:dataExtractionRules'] = '@xml/wlwallet_data_extraction_rules';
++    app.$['android:usesCleartextTraffic'] = 'false';
++    return cfg;
++  });
++};
+diff --git a/apps/rn-wallet-demo/src/WalletApp.tsx b/apps/rn-wallet-demo/src/WalletApp.tsx
+index 0f72da1..f3a9afb 100644
+--- a/apps/rn-wallet-demo/src/WalletApp.tsx
++++ b/apps/rn-wallet-demo/src/WalletApp.tsx
+@@ -52,6 +52,8 @@ import { deleteLastReceive } from './wlwallet/displayPrefs';
+ import { showBackupBanner } from './wlwallet/phraseVaultCrypto';
+ import type { PhraseBackup } from './wlwallet/phraseVaultCrypto';
+ import {
++  beginPhraseSealing,
++  clearPhraseSealing,
+   deletePhrase,
+   getPhraseState,
+   setPhraseState as savePhraseState,
+@@ -437,15 +439,18 @@ export function WalletApp() {
+       const walletId = selectedWalletId;
+       if (kind === 'password' && password && walletId && mnemonicWords.length > 0) {
+         setSealing(true);
+-        void storePhrase(walletId, mnemonicWords, password)
++        void beginPhraseSealing(walletId)
++          .catch(() => undefined)
++          .then(() => storePhrase(walletId, mnemonicWords, password))
+           .then(() => {
+             setPhraseStateLocal('pending');
+             setMnemonic([]);
+             setBackupAcknowledged(true);
+           })
+           .catch(() => {
+-            // Leave mnemonic staged and backupAcknowledged false: the
+-            // upstream BackupScreen renders.
++            // Clear the 'sealing' marker and leave mnemonic staged +
++            // backupAcknowledged false so the upfront BackupScreen renders.
++            void clearPhraseSealing(walletId);
+           })
+           .finally(() => setSealing(false));
+       }
+@@ -780,7 +785,7 @@ export function WalletApp() {
+     <LabelsProvider walletId={activeEntry?.id ?? null}>
+     <AppShell tab={tab} onTab={setTab} network={network}>
+       {showBackupBanner(phraseState) ? (
+-        <PhraseBackupBanner onPress={() => setTab('settings')} />
++        <PhraseBackupBanner state={phraseState} onPress={() => setTab('settings')} />
+       ) : null}
+       <RecoveryBanner />
+       <ExitBanner onNavigate={setTab} />
+diff --git a/apps/rn-wallet-demo/src/components/ui/Field.tsx b/apps/rn-wallet-demo/src/components/ui/Field.tsx
+index 1f0aa96..542363c 100644
+--- a/apps/rn-wallet-demo/src/components/ui/Field.tsx
++++ b/apps/rn-wallet-demo/src/components/ui/Field.tsx
+@@ -53,6 +53,7 @@ export function Field({
+   onChange,
+   placeholder,
+   secure = false,
++  noAutofill,
+   mono = false,
+   numeric = false,
+   disabled = false,
+@@ -63,6 +64,9 @@ export function Field({
+   onChange: (next: string) => void;
+   placeholder?: string;
+   secure?: boolean;
++  // WLWallet: disable OS autofill and keyboard learning on sensitive inputs
++  // (passwords, recovery words). Defaults to true whenever `secure` is true.
++  noAutofill?: boolean;
+   mono?: boolean;
+   numeric?: boolean;
+   disabled?: boolean;
+@@ -71,6 +75,7 @@ export function Field({
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+   const [revealed, setRevealed] = useState(false);
++  const suppressAutofill = noAutofill ?? secure;
+ 
+   return (
+     <View style={styles.wrap}>
+@@ -86,6 +91,10 @@ export function Field({
+           editable={!disabled}
+           autoCapitalize={autoCapitalize}
+           autoCorrect={false}
++          spellCheck={!suppressAutofill}
++          autoComplete={suppressAutofill ? 'off' : undefined}
++          importantForAutofill={suppressAutofill ? 'no' : 'auto'}
++          textContentType={suppressAutofill ? 'none' : undefined}
+           style={[
+             styles.input,
+             mono && styles.mono,
+diff --git a/apps/rn-wallet-demo/src/screens/onboarding/BackupScreen.tsx b/apps/rn-wallet-demo/src/screens/onboarding/BackupScreen.tsx
+index 401a667..22db0ca 100644
+--- a/apps/rn-wallet-demo/src/screens/onboarding/BackupScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/onboarding/BackupScreen.tsx
+@@ -1,5 +1,6 @@
+ import { Text, View } from 'react-native';
+ import { Check, TriangleAlert } from 'lucide-react-native';
++import { usePreventScreenCapture } from 'expo-screen-capture';
+ import { useWalletRefresh } from '@lightninglabs/wavelength-react';
+ import { AuthHeader } from '../../components/layout/AuthHeader';
+ import { AuthLayout } from '../../components/layout/AuthLayout';
+@@ -71,6 +72,9 @@ export function BackupScreen({
+   mnemonic: string[];
+   onAcknowledge: () => void;
+ }) {
++  // WLWallet: block screenshots/recording (Android FLAG_SECURE) while the
++  // upfront recovery phrase is on screen.
++  usePreventScreenCapture('wlwallet-backup');
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+   const { refresh, refreshPending } = useWalletRefresh();
+diff --git a/apps/rn-wallet-demo/src/screens/onboarding/CreateWalletScreen.tsx b/apps/rn-wallet-demo/src/screens/onboarding/CreateWalletScreen.tsx
+index f3da3b0..4235ba7 100644
+--- a/apps/rn-wallet-demo/src/screens/onboarding/CreateWalletScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/onboarding/CreateWalletScreen.tsx
+@@ -1,6 +1,7 @@
+ import { useState } from 'react';
+ import { Text, View } from 'react-native';
+ import { Fingerprint, KeyRound, ShieldCheck } from 'lucide-react-native';
++import { usePreventScreenCapture } from 'expo-screen-capture';
+ import { AuthHeader } from '../../components/layout/AuthHeader';
+ import { AuthLayout } from '../../components/layout/AuthLayout';
+ import { PrimaryButton, TextLink } from '../../components/ui/Button';
+@@ -13,6 +14,10 @@ import {
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
++import {
++  MIN_PASSWORD_LENGTH,
++  validateNewPassword,
++} from '../../wlwallet/securityPolicy';
+ 
+ const makeStyles = (p: Palette) => ({
+   section: {
+@@ -84,6 +89,8 @@ export function CreateWalletScreen({
+   /** Dismisses the restore-failure message. */
+   onDismissRestoreFailure?: () => void;
+ }) {
++  // WLWallet: block screenshots/recording while choosing a wallet password.
++  usePreventScreenCapture('wlwallet-create');
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+   // Default to a passkey wallet when supported; otherwise password is the
+@@ -97,7 +104,8 @@ export function CreateWalletScreen({
+   // A passkey wallet derives its DB password, so the password fields are
+   // hidden and do not gate submission.
+   const passkeyCreate = walletMode === 'passkey';
+-  const passwordOk = password.length > 0 && password === confirm;
++  const passwordCheck = validateNewPassword(password, confirm);
++  const passwordOk = passwordCheck.ok;
+   const anyBusy = busy || passkeyBusy;
+   const canSubmit = passkeyCreate ? !anyBusy : !anyBusy && passwordOk;
+ 
+@@ -126,7 +134,7 @@ export function CreateWalletScreen({
+             <Field
+               label="Password"
+               secure
+-              placeholder="••••••••••"
++              placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+               value={password}
+               onChange={setPassword}
+             />
+@@ -137,6 +145,9 @@ export function CreateWalletScreen({
+               value={confirm}
+               onChange={setConfirm}
+             />
++            {!passwordCheck.ok && passwordCheck.message ? (
++              <InlineError message={passwordCheck.message} />
++            ) : null}
+           </>
+         ) : null}
+ 
+diff --git a/apps/rn-wallet-demo/src/screens/onboarding/OnboardingFlow.tsx b/apps/rn-wallet-demo/src/screens/onboarding/OnboardingFlow.tsx
+index d285bc1..2c94ca2 100644
+--- a/apps/rn-wallet-demo/src/screens/onboarding/OnboardingFlow.tsx
++++ b/apps/rn-wallet-demo/src/screens/onboarding/OnboardingFlow.tsx
+@@ -13,6 +13,7 @@ import { WalletMode } from '../../components/ui/WalletTypePicker';
+ import { CreateWalletScreen } from './CreateWalletScreen';
+ import { LoadingScreen } from './LoadingScreen';
+ import { RestoreWalletScreen } from './RestoreWalletScreen';
++import { PASSKEY_ENROLLMENT_ENABLED } from '../../wlwallet/securityPolicy';
+ 
+ // passkeyName labels a freshly created passkey with the wallet's user-chosen
+ // name plus a timestamp, so wallets stay distinguishable in the OS prompt.
+@@ -72,10 +73,15 @@ export function OnboardingFlow({
+   const [restorePasskeyPending, setRestorePasskeyPending] = useState(false);
+   const [restorePasskeyError, setRestorePasskeyError] = useState('');
+ 
++  // WLWallet: disable Passkey enrollment until WLWallet has its own package ID
++  // and RP domain (/.well-known/assetlinks.json); upstream's RP rejects
++  // WLWallet-signed APKs. Skip the capability probe spinner when disabled.
++  const passkeyAvailable = PASSKEY_ENROLLMENT_ENABLED && Boolean(passkey.supported);
++
+   // Passkey support is still probing: hold on a loading screen rather than
+   // flash a password-only form that would flip to passkey-first a moment
+   // later. The probe is memoized and warmed at boot, so this rarely paints.
+-  if (passkey.supported === null) {
++  if (PASSKEY_ENROLLMENT_ENABLED && passkey.supported === null) {
+     return (
+       <LoadingScreen
+         network={network}
+@@ -288,7 +294,7 @@ export function OnboardingFlow({
+         busy={onboardingBusy}
+         error={onboardingError}
+         onRestorePasskey={
+-          passkey.supported ? () => void onRestorePasskey() : undefined
++          passkeyAvailable ? () => void onRestorePasskey() : undefined
+         }
+         passkeyBusy={restorePasskeyPending}
+         passkeyError={restorePasskeyError}
+@@ -301,7 +307,7 @@ export function OnboardingFlow({
+   return (
+     <CreateWalletScreen
+       network={network}
+-      passkeySupported={passkey.supported}
++      passkeySupported={passkeyAvailable}
+       onCreate={onCreate}
+       onBack={onBack}
+       busy={onboardingBusy}
+diff --git a/apps/rn-wallet-demo/src/screens/onboarding/RestoreWalletScreen.tsx b/apps/rn-wallet-demo/src/screens/onboarding/RestoreWalletScreen.tsx
+index c58ab5f..70cb6ba 100644
+--- a/apps/rn-wallet-demo/src/screens/onboarding/RestoreWalletScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/onboarding/RestoreWalletScreen.tsx
+@@ -1,6 +1,7 @@
+ import { useState } from 'react';
+ import { Pressable, Text, TextInput, View } from 'react-native';
+ import * as Clipboard from 'expo-clipboard';
++import { usePreventScreenCapture } from 'expo-screen-capture';
+ import { ClipboardPaste, Fingerprint, KeyRound } from 'lucide-react-native';
+ import { AuthHeader } from '../../components/layout/AuthHeader';
+ import { AuthLayout } from '../../components/layout/AuthLayout';
+@@ -12,6 +13,10 @@ import { ToggleRow } from '../../components/ui/ToggleRow';
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
++import {
++  MIN_PASSWORD_LENGTH,
++  validateNewPassword,
++} from '../../wlwallet/securityPolicy';
+ 
+ // resize grows or shrinks a word list to the requested length, preserving any
+ // already-entered words.
+@@ -180,6 +185,8 @@ export function RestoreWalletScreen({
+   /** Dismisses the restore-failure message. */
+   onDismissRestoreFailure?: () => void;
+ }) {
++  // WLWallet: block screenshots/recording while entering recovery words & password.
++  usePreventScreenCapture('wlwallet-restore');
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+   const [password, setPassword] = useState('');
+@@ -193,7 +200,8 @@ export function RestoreWalletScreen({
+   const [showAdvanced, setShowAdvanced] = useState(false);
+   const [recoveryWindow, setRecoveryWindow] = useState('');
+ 
+-  const passwordOk = password.length > 0 && password === confirm;
++  const passwordCheck = validateNewPassword(password, confirm);
++  const passwordOk = passwordCheck.ok;
+   const wordsOk = words.every((w) => w.trim().length > 0);
+   // An empty window field means "let the daemon default"; only a present value
+   // must parse to a positive integer.
+@@ -255,7 +263,7 @@ export function RestoreWalletScreen({
+         <Field
+           label="New password"
+           secure
+-          placeholder="••••••••••"
++          placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
+           value={password}
+           onChange={setPassword}
+         />
+@@ -266,6 +274,9 @@ export function RestoreWalletScreen({
+           value={confirm}
+           onChange={setConfirm}
+         />
++        {!passwordCheck.ok && passwordCheck.message ? (
++          <InlineError message={passwordCheck.message} />
++        ) : null}
+ 
+         <View>
+           <View style={styles.phraseHead}>
+@@ -298,6 +309,10 @@ export function RestoreWalletScreen({
+                   }
+                   autoCapitalize="none"
+                   autoCorrect={false}
++                  spellCheck={false}
++                  autoComplete="off"
++                  importantForAutofill="no"
++                  textContentType="none"
+                   placeholderTextColor={palette.faint}
+                   accessibilityLabel={`Word ${i + 1}`}
+                 />
+diff --git a/apps/rn-wallet-demo/src/screens/onboarding/UnlockScreen.tsx b/apps/rn-wallet-demo/src/screens/onboarding/UnlockScreen.tsx
+index 6d48e16..9822788 100644
+--- a/apps/rn-wallet-demo/src/screens/onboarding/UnlockScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/onboarding/UnlockScreen.tsx
+@@ -1,6 +1,7 @@
+ import { useState } from 'react';
+ import { Pressable, Text, View } from 'react-native';
+ import { Fingerprint, KeyRound, RotateCcw } from 'lucide-react-native';
++import { usePreventScreenCapture } from 'expo-screen-capture';
+ import {
+   useWalletPasskey,
+   useWalletUnlock,
+@@ -102,6 +103,8 @@ export function UnlockScreen({
+   onBack: () => void;
+   onRemove: () => void;
+ }) {
++  // WLWallet: block screenshots/recording while the unlock password screen is visible.
++  usePreventScreenCapture('wlwallet-unlock');
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+   const [password, setPassword] = useState('');
+@@ -147,6 +150,7 @@ export function UnlockScreen({
+       // Surfaced via unlockError.
+       return;
+     }
++    setPassword('');
+     // Outside the try: a throwing AsyncStorage write in onWalletUnlocked
+     // must not be swallowed by unlock's own catch.
+     onWalletUnlocked('password');
+diff --git a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+index 3cd7a3e..397f871 100644
+--- a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+@@ -38,6 +38,7 @@ import { checkInvoice } from '../../wlwallet/invoiceCheck';
+ import { parsePaste } from '../../wlwallet/pasteCore';
+ import { ScanResult, parseScan } from '../../wlwallet/scanParse';
+ import { amountOverBalance } from '../../wlwallet/sendFit';
++import { unwrapTypedUri } from '../../wlwallet/securityPolicy';
+ 
+ // nowSeconds is the unix clock the quote countdown compares against.
+ function nowSeconds(): number {
+@@ -274,7 +275,7 @@ export function SendScreen({
+   // The daemon ignores amountSat on the invoice path and currently rejects an
+   // amountless invoice outright, so an invoice never asks for an amount. An
+   // address does unless it is sweeping everything.
+-  const needsAmount = isAddress && !sweepAll && parseScan(dest).kind !== 'unsupported';
++  const needsAmount = isAddress && !sweepAll && typedParse.kind !== 'unsupported';
+   const amountReady =
+     !needsAmount || (Number.isInteger(Number(amount)) && Number(amount) > 0);
+   // WLWallet: a typed on-chain amount already over the spendable balance can
+@@ -604,8 +605,18 @@ export function SendScreen({
+             <TextInput
+               value={dest}
+               onChangeText={(t) => {
+-                setDest(t);
+-                setScanNote('');
++                const unwrapped = unwrapTypedUri(t);
++                if (unwrapped) {
++                  setDest(unwrapped.text);
++                  setScanNote(
++                    unwrapped.uriAmountBtc
++                      ? `The pasted link requested ${unwrapped.uriAmountBtc} BTC. Amounts are not filled in automatically: check it and type it below.`
++                      : '',
++                  );
++                } else {
++                  setDest(t);
++                  setScanNote('');
++                }
+               }}
+               multiline
+               placeholder="lnbc… or tb1q…"
+diff --git a/apps/rn-wallet-demo/src/wlwallet/PhraseBackup.tsx b/apps/rn-wallet-demo/src/wlwallet/PhraseBackup.tsx
+index 84ac07e..ee031fb 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/PhraseBackup.tsx
++++ b/apps/rn-wallet-demo/src/wlwallet/PhraseBackup.tsx
+@@ -1,11 +1,15 @@
+ // WLWallet add-on: UI for "write the recovery phrase down later".
+-// - PhraseBackupBanner: persistent strip while the phrase is unconfirmed.
+-// - RecoveryPhraseSection: Settings block (show phrase, "written down" toggle).
+-// - PhraseRevealModal: password prompt -> word grid; blocks screenshots and
+-//   screen recording while open; no copy button by design.
+-// - PhraseGuardProvider: wraps every wallet-delete path; a wallet whose phrase
+-//   is unconfirmed must show its words one last time (or the user must
+-//   explicitly accept losing it) before the delete runs (never strand funds).
++// - PhraseBackupBanner: persistent strip while the phrase is unconfirmed or
++//   interrupted during creation.
++// - RecoveryPhraseSection: Settings block (show phrase, verified "written down"
++//   toggle with 2-word spot check).
++// - PhraseRevealOverlay: rendered inside MainActivity's own window (NOT a React
++//   Native <Modal>, because RN Modal creates a separate Android Dialog window
++//   whose FLAG_SECURE is snapshotted before usePreventScreenCapture's effect
++//   runs). Blocks screenshots/recording via FLAG_SECURE while mounted; includes
++//   exponential backoff on consecutive wrong passwords; no copy button by design.
++// - PhraseGuardProvider: wraps every wallet-delete path and hosts the root-level
++//   PhraseRevealOverlay so Settings and the delete guard share one secure overlay.
+ import {
+   ReactNode,
+   createContext,
+@@ -14,8 +18,17 @@ import {
+   useEffect,
+   useState,
+ } from 'react';
+-import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
+-import { Eye, TriangleAlert } from 'lucide-react-native';
++import {
++  BackHandler,
++  KeyboardAvoidingView,
++  Platform,
++  Pressable,
++  ScrollView,
++  Text,
++  View,
++} from 'react-native';
++import { Check, Eye, TriangleAlert } from 'lucide-react-native';
++import { getRandomBytes } from 'expo-crypto';
+ import { usePreventScreenCapture } from 'expo-screen-capture';
+ import { Palette, fonts } from '../theme/tokens';
+ import { useTheme } from '../theme/ThemeProvider';
+@@ -28,8 +41,14 @@ import { ConfirmDialog } from '../components/ui/ConfirmDialog';
+ import { WrongPasswordError, deleteNeedsPhraseGuard } from './phraseVaultCrypto';
+ import type { PhraseBackup } from './phraseVaultCrypto';
+ import { getPhraseState, revealPhrase } from './phraseVault';
++import {
++  pickVerificationIndices,
++  revealBackoffMs,
++  verifyWordAnswers,
++} from './securityPolicy';
+ 
+ const makeStyles = (p: Palette) => ({
++  root: { flex: 1 },
+   banner: {
+     alignItems: 'center' as const,
+     backgroundColor: p.badSoft,
+@@ -42,8 +61,17 @@ const makeStyles = (p: Palette) => ({
+   },
+   bannerText: { color: p.text, flex: 1, fontFamily: fonts.sans, fontSize: 12, lineHeight: 17 },
+   bannerStrong: { color: p.bad, fontFamily: fonts.sansSemiBold },
++  overlayRoot: {
++    position: 'absolute' as const,
++    top: 0,
++    right: 0,
++    bottom: 0,
++    left: 0,
++    elevation: 20,
++    zIndex: 1000,
++  },
+   backdrop: {
+-    backgroundColor: 'rgba(0, 0, 0, 0.6)',
++    backgroundColor: 'rgba(0, 0, 0, 0.72)',
+     flex: 1,
+     justifyContent: 'center' as const,
+     padding: 16,
+@@ -68,6 +96,17 @@ const makeStyles = (p: Palette) => ({
+     padding: 10,
+   },
+   warningText: { color: p.warn, flex: 1, fontFamily: fonts.sans, fontSize: 12, lineHeight: 17 },
++  dangerBox: {
++    alignItems: 'flex-start' as const,
++    backgroundColor: p.badSoft,
++    borderColor: p.bad,
++    borderWidth: 1,
++    flexDirection: 'row' as const,
++    gap: 8,
++    marginTop: 12,
++    padding: 12,
++  },
++  dangerText: { color: p.bad, flex: 1, fontFamily: fonts.sans, fontSize: 12, lineHeight: 17 },
+   grid: { flexDirection: 'row' as const, flexWrap: 'wrap' as const, gap: 6, marginBottom: 12 },
+   wordBox: {
+     alignItems: 'center' as const,
+@@ -90,28 +129,48 @@ const makeStyles = (p: Palette) => ({
+ 
+ // ---------- Banner ----------
+ 
+-export function PhraseBackupBanner({ onPress }: { onPress: () => void }) {
++export function PhraseBackupBanner({
++  state = 'pending',
++  onPress,
++}: {
++  state?: PhraseBackup | null;
++  onPress: () => void;
++}) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
++  const interrupted = state === 'interrupted';
+ 
+   return (
+     <Pressable
+       onPress={onPress}
+       style={styles.banner}
+       accessibilityRole="button"
+-      accessibilityLabel="Recovery phrase not backed up. Open settings to back it up."
++      accessibilityLabel={
++        interrupted
++          ? 'Recovery phrase backup was interrupted. Open settings for details.'
++          : 'Recovery phrase not backed up. Open settings to back it up.'
++      }
+     >
+       <TriangleAlert size={16} color={palette.bad} />
+       <Text style={styles.bannerText}>
+-        <Text style={styles.bannerStrong}>Recovery phrase not backed up. </Text>
+-        Write it down as soon as you can: without it, losing this phone means
+-        losing your funds. Tap to back up.
++        {interrupted ? (
++          <>
++            <Text style={styles.bannerStrong}>Recovery phrase backup was interrupted. </Text>
++            Do not receive funds into this wallet. Tap Settings for next steps.
++          </>
++        ) : (
++          <>
++            <Text style={styles.bannerStrong}>Recovery phrase not backed up. </Text>
++            Write it down as soon as you can: without it, losing this phone means
++            losing your funds. Tap to back up.
++          </>
++        )}
+       </Text>
+     </Pressable>
+   );
+ }
+ 
+-// ---------- Reveal modal ----------
++// ---------- Secure root overlay (NO RN Modal — shares MainActivity FLAG_SECURE) ----------
+ 
+ function WordGrid({ words }: { words: string[] }) {
+   const styles = useThemedStyles(makeStyles);
+@@ -128,74 +187,134 @@ function WordGrid({ words }: { words: string[] }) {
+   );
+ }
+ 
+-// NoCapture blocks screenshots/recording (Android FLAG_SECURE) while mounted.
+-function NoCapture() {
+-  usePreventScreenCapture('wlwallet-phrase');
+-
+-  return null;
+-}
+-
+-export function PhraseRevealModal({
+-  open,
+-  walletId,
+-  title = 'Recovery phrase',
+-  doneLabel = 'Done',
+-  onDone,
+-  onCancel,
+-  footer,
+-}: {
+-  open: boolean;
++type OverlayRequest = {
+   walletId: string;
+-  title?: string;
+-  doneLabel?: string;
++  mode: 'reveal' | 'verify';
++  title: string;
++  doneLabel: string;
+   onDone: () => void;
+   onCancel: () => void;
++  onVerified?: () => void;
+   footer?: ReactNode;
+-}) {
++};
++
++function PhraseRevealOverlay({ req }: { req: OverlayRequest }) {
++  // Runs directly inside MainActivity's window hierarchy (not a separate Android
++  // Dialog), so FLAG_SECURE covers the rendered words without any Modal race.
++  usePreventScreenCapture('wlwallet-phrase');
++
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+   const [password, setPassword] = useState('');
+   const [words, setWords] = useState<string[] | null>(null);
++  const [step, setStep] = useState<'password' | 'words' | 'verify'>('password');
++  const [indices, setIndices] = useState<[number, number] | null>(null);
++  const [ans0, setAns0] = useState('');
++  const [ans1, setAns1] = useState('');
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState('');
++  const [failedAttempts, setFailedAttempts] = useState(0);
++  const [cooldownUntil, setCooldownUntil] = useState(0);
++  const [now, setNow] = useState(() => Date.now());
+ 
+-  // Forget everything when the modal closes.
++  // Tick once a second only while a wrong-password cooldown is active.
+   useEffect(() => {
+-    if (!open) {
+-      setPassword('');
+-      setWords(null);
+-      setError('');
+-      setBusy(false);
+-    }
+-  }, [open]);
++    if (cooldownUntil <= Date.now()) return;
++    setNow(Date.now());
++    const id = setInterval(() => {
++      const t = Date.now();
++      setNow(t);
++      if (t >= cooldownUntil) {
++        clearInterval(id);
++      }
++    }, 500);
++    return () => clearInterval(id);
++  }, [cooldownUntil]);
++
++  // Intercept Android hardware Back button like Modal's onRequestClose.
++  useEffect(() => {
++    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
++      if (!busy) {
++        req.onCancel();
++      }
++      return true;
++    });
++    return () => sub.remove();
++  }, [busy, req]);
++
++  const cooldownSec = Math.max(0, Math.ceil((cooldownUntil - now) / 1000));
++
++  function startVerify(wordList: string[]) {
++    setIndices(pickVerificationIndices(wordList.length, getRandomBytes));
++    setAns0('');
++    setAns1('');
++    setError('');
++    setStep('verify');
++  }
+ 
+   async function unlock() {
++    if (cooldownUntil > Date.now()) return;
+     setBusy(true);
+     setError('');
+     try {
+-      setWords(await revealPhrase(walletId, password));
++      const opened = await revealPhrase(req.walletId, password);
+       setPassword('');
++      setFailedAttempts(0);
++      setCooldownUntil(0);
++      setWords(opened);
++      if (req.mode === 'verify') {
++        startVerify(opened);
++      } else {
++        setStep('words');
++      }
+     } catch (err) {
+-      setError(
+-        err instanceof WrongPasswordError
+-          ? 'Wrong password.'
+-          : err instanceof Error
++      if (err instanceof WrongPasswordError) {
++        const nextFails = failedAttempts + 1;
++        setFailedAttempts(nextFails);
++        const waitMs = revealBackoffMs(nextFails);
++        if (waitMs > 0) {
++          const until = Date.now() + waitMs;
++          setCooldownUntil(until);
++          setNow(Date.now());
++          setError(`Wrong password. Wait ${Math.ceil(waitMs / 1000)}s before trying again.`);
++        } else {
++          setError('Wrong password.');
++        }
++      } else {
++        setError(
++          err instanceof Error
+             ? err.message
+             : 'Could not open the recovery phrase.',
+-      );
++        );
++      }
+     } finally {
+       setBusy(false);
+     }
+   }
+ 
++  function submitVerify() {
++    if (!words || !indices) return;
++    if (verifyWordAnswers(words, indices, [ans0, ans1])) {
++      setWords(null);
++      setAns0('');
++      setAns1('');
++      req.onVerified?.();
++      req.onDone();
++    } else {
++      setError('Those words do not match. Check your written copy and try again.');
++    }
++  }
++
+   return (
+-    <Modal visible={open} transparent animationType="fade" onRequestClose={onCancel}>
+-      {open ? <NoCapture /> : null}
+-      <View style={styles.backdrop}>
++    <View style={styles.overlayRoot} accessibilityViewIsModal>
++      <KeyboardAvoidingView
++        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
++        style={styles.backdrop}
++      >
+         <View style={styles.card}>
+-          <ScrollView>
+-            <Text style={styles.title}>{title}</Text>
+-            {words ? (
++          <ScrollView keyboardShouldPersistTaps="handled">
++            <Text style={styles.title}>{req.title}</Text>
++            {step === 'words' && words ? (
+               <>
+                 <Text style={styles.body}>
+                   Write these {words.length} words down on paper, in order, and
+@@ -210,15 +329,71 @@ export function PhraseRevealModal({
+                 </View>
+                 <WordGrid words={words} />
+                 <View style={styles.gap}>
+-                  <PrimaryButton onPress={onDone}>{doneLabel}</PrimaryButton>
+-                  {footer}
++                  {req.onVerified ? (
++                    <PrimaryButton icon={Check} onPress={() => startVerify(words)}>
++                      I've written them down — verify
++                    </PrimaryButton>
++                  ) : null}
++                  {req.onVerified ? (
++                    <GhostButton onPress={req.onDone}>{req.doneLabel}</GhostButton>
++                  ) : (
++                    <PrimaryButton onPress={req.onDone}>{req.doneLabel}</PrimaryButton>
++                  )}
++                  {req.footer}
++                </View>
++              </>
++            ) : step === 'verify' && words && indices ? (
++              <>
++                <Text style={styles.body}>
++                  Confirm your written backup by entering two words from your
++                  paper copy.
++                </Text>
++                <View style={styles.gap}>
++                  <Field
++                    label={`Word #${indices[0] + 1}`}
++                    noAutofill
++                    placeholder="Enter word"
++                    value={ans0}
++                    onChange={(v) => {
++                      setAns0(v);
++                      setError('');
++                    }}
++                  />
++                  <Field
++                    label={`Word #${indices[1] + 1}`}
++                    noAutofill
++                    placeholder="Enter word"
++                    value={ans1}
++                    onChange={(v) => {
++                      setAns1(v);
++                      setError('');
++                    }}
++                  />
++                  <PrimaryButton
++                    icon={Check}
++                    onPress={submitVerify}
++                    disabled={!ans0.trim() || !ans1.trim()}
++                  >
++                    Confirm backup
++                  </PrimaryButton>
++                  <InlineError message={error} />
++                  <GhostButton
++                    onPress={() => {
++                      setError('');
++                      setStep('words');
++                    }}
++                  >
++                    Show words again
++                  </GhostButton>
++                  <GhostButton onPress={req.onCancel}>Cancel</GhostButton>
+                 </View>
+               </>
+             ) : (
+               <>
+                 <Text style={styles.body}>
+-                  Enter this wallet's password to show its recovery phrase. Make
+-                  sure nobody can see your screen.
++                  {req.mode === 'verify'
++                    ? "Enter this wallet's password to verify your written recovery phrase."
++                    : "Enter this wallet's password to show its recovery phrase. Make sure nobody can see your screen."}
+                 </Text>
+                 <View style={styles.gap}>
+                   <Field
+@@ -226,100 +401,38 @@ export function PhraseRevealModal({
+                     secure
+                     value={password}
+                     onChange={setPassword}
+-                    disabled={busy}
++                    disabled={busy || cooldownSec > 0}
+                   />
+                   <PrimaryButton
+-                    icon={Eye}
++                    icon={req.mode === 'verify' ? Check : Eye}
+                     onPress={() => void unlock()}
+-                    disabled={!password || busy}
++                    disabled={!password || busy || cooldownSec > 0}
+                     busy={busy}
+                   >
+-                    {busy ? 'Checking…' : 'Show recovery phrase'}
++                    {busy
++                      ? 'Checking…'
++                      : cooldownSec > 0
++                        ? `Wait ${cooldownSec}s…`
++                        : req.mode === 'verify'
++                          ? 'Continue to verify'
++                          : 'Show recovery phrase'}
+                   </PrimaryButton>
+                   <InlineError message={error} />
+-                  <GhostButton onPress={onCancel} disabled={busy}>
++                  <GhostButton onPress={req.onCancel} disabled={busy}>
+                     Cancel
+                   </GhostButton>
+-                  {footer}
++                  {req.footer}
+                 </View>
+               </>
+             )}
+           </ScrollView>
+         </View>
+-      </View>
+-    </Modal>
+-  );
+-}
+-
+-// ---------- Settings section ----------
+-
+-export function RecoveryPhraseSection({
+-  walletId,
+-  state,
+-  onStateChange,
+-}: {
+-  walletId: string;
+-  state: PhraseBackup | null;
+-  onStateChange: (next: PhraseBackup) => void;
+-}) {
+-  const styles = useThemedStyles(makeStyles);
+-  const [revealing, setRevealing] = useState(false);
+-  const [confirmOn, setConfirmOn] = useState(false);
+-
+-  if (state === null) {
+-    return (
+-      <Text style={styles.hint}>
+-        This wallet's recovery phrase is not stored in the app. It was shown
+-        once when the wallet was created, or the wallet was restored from it.
+-      </Text>
+-    );
+-  }
+-
+-  return (
+-    <>
+-      <View style={styles.sectionButton}>
+-        <GhostButton icon={Eye} onPress={() => setRevealing(true)}>
+-          Show recovery phrase
+-        </GhostButton>
+-      </View>
+-      <ToggleRow
+-        title="I've written down my recovery phrase"
+-        subtitle={
+-          state === 'confirmed'
+-            ? 'Backup confirmed. You can still view the words with your password.'
+-            : 'Turn on once all words are on paper. Hides the reminder banner.'
+-        }
+-        on={state === 'confirmed'}
+-        onChange={(next) => {
+-          if (next) {
+-            setConfirmOn(true);
+-          } else {
+-            onStateChange('pending');
+-          }
+-        }}
+-      />
+-      <PhraseRevealModal
+-        open={revealing}
+-        walletId={walletId}
+-        onDone={() => setRevealing(false)}
+-        onCancel={() => setRevealing(false)}
+-      />
+-      <ConfirmDialog
+-        open={confirmOn}
+-        title="Written down all the words?"
+-        description="Only confirm if every word is on paper, in order. If this phone is lost or reset, those words are the only way to get your funds back."
+-        confirmLabel="Yes, I have them"
+-        onConfirm={() => {
+-          setConfirmOn(false);
+-          onStateChange('confirmed');
+-        }}
+-        onCancel={() => setConfirmOn(false)}
+-      />
+-    </>
++      </KeyboardAvoidingView>
++    </View>
+   );
+ }
+ 
+-// ---------- Delete guard ----------
++// ---------- Provider (delete guard + root overlay host) ----------
+ 
+ type GuardRequest = {
+   // Wallets about to be deleted that still have an unconfirmed phrase.
+@@ -331,10 +444,15 @@ type GuardApi = {
+   // guardDelete runs `proceed` immediately when no listed wallet has an
+   // unconfirmed phrase; otherwise it shows the guard first.
+   guardDelete: (wallets: { id: string; name: string }[], proceed: () => void) => void;
++  openPhraseOverlay: (req: Omit<OverlayRequest, 'onDone' | 'onCancel'> & {
++    onDone?: () => void;
++    onCancel?: () => void;
++  }) => void;
+ };
+ 
+ const GuardContext = createContext<GuardApi>({
+   guardDelete: (_w, proceed) => proceed(),
++  openPhraseOverlay: () => undefined,
+ });
+ 
+ export function usePhraseDeleteGuard(): GuardApi {
+@@ -342,8 +460,10 @@ export function usePhraseDeleteGuard(): GuardApi {
+ }
+ 
+ export function PhraseGuardProvider({ children }: { children: ReactNode }) {
++  const styles = useThemedStyles(makeStyles);
+   const [req, setReq] = useState<GuardRequest | null>(null);
+   const [confirmLoss, setConfirmLoss] = useState(false);
++  const [overlay, setOverlay] = useState<OverlayRequest | null>(null);
+ 
+   const guardDelete = useCallback(
+     (wallets: { id: string; name: string }[], proceed: () => void) => {
+@@ -366,50 +486,159 @@ export function PhraseGuardProvider({ children }: { children: ReactNode }) {
+     [],
+   );
+ 
+-  const close = () => {
++  const openPhraseOverlay = useCallback(
++    (opts: Omit<OverlayRequest, 'onDone' | 'onCancel'> & {
++      onDone?: () => void;
++      onCancel?: () => void;
++    }) => {
++      setOverlay({
++        ...opts,
++        onDone: () => {
++          setOverlay(null);
++          opts.onDone?.();
++        },
++        onCancel: () => {
++          setOverlay(null);
++          opts.onCancel?.();
++        },
++      });
++    },
++    [],
++  );
++
++  const closeGuard = () => {
+     setReq(null);
+     setConfirmLoss(false);
+   };
+   const runDelete = () => {
+     const p = req?.proceed;
+-    close();
++    closeGuard();
+     p?.();
+   };
+ 
+   const single = req && req.pending.length === 1 ? req.pending[0] : null;
+   const names = req ? req.pending.map((w) => `"${w.name}"`).join(', ') : '';
+ 
+-  return (
+-    <GuardContext.Provider value={{ guardDelete }}>
+-      {children}
+-      {single ? (
+-        <PhraseRevealModal
+-          open={!!req && !confirmLoss}
+-          walletId={single.id}
+-          title={`Back up "${single.name}" before deleting`}
+-          doneLabel="I've written it down. Delete wallet"
+-          onDone={runDelete}
+-          onCancel={close}
+-          footer={
++  const activeOverlay: OverlayRequest | null =
++    overlay ??
++    (single && !confirmLoss
++      ? {
++          walletId: single.id,
++          mode: 'reveal',
++          title: `Back up "${single.name}" before deleting`,
++          doneLabel: "I've written it down. Delete wallet",
++          onDone: runDelete,
++          onCancel: closeGuard,
++          footer: (
+             <TextLink onPress={() => setConfirmLoss(true)}>
+               I can't. Delete without a backup
+             </TextLink>
+-          }
+-        />
+-      ) : null}
++          ),
++        }
++      : null);
++
++  return (
++    <GuardContext.Provider value={{ guardDelete, openPhraseOverlay }}>
++      <View style={styles.root}>
++        {children}
++        {activeOverlay ? <PhraseRevealOverlay req={activeOverlay} /> : null}
++      </View>
+       <ConfirmDialog
+         open={!!req && (!single || confirmLoss)}
+         title="Delete without a backup?"
+         description={`The recovery phrase for ${names} was never confirmed as written down. If ${
+           req && req.pending.length > 1 ? 'they hold' : 'it holds'
+         } any funds, deleting now loses them for good.${
+-          single ? '' : ' To back up first, cancel and open each wallet\'s Settings.'
++          single ? '' : " To back up first, cancel and open each wallet's Settings."
+         }`}
+         confirmLabel="Delete and lose access"
+         destructive
+         onConfirm={runDelete}
+-        onCancel={single ? () => setConfirmLoss(false) : close}
++        onCancel={single ? () => setConfirmLoss(false) : closeGuard}
+       />
+     </GuardContext.Provider>
+   );
+ }
++
++// ---------- Settings section ----------
++
++export function RecoveryPhraseSection({
++  walletId,
++  state,
++  onStateChange,
++}: {
++  walletId: string;
++  state: PhraseBackup | null;
++  onStateChange: (next: PhraseBackup) => void;
++}) {
++  const { palette } = useTheme();
++  const styles = useThemedStyles(makeStyles);
++  const { openPhraseOverlay } = usePhraseDeleteGuard();
++
++  if (state === null) {
++    return (
++      <Text style={styles.hint}>
++        This wallet's recovery phrase is not stored in the app. It was shown
++        once when the wallet was created, or the wallet was restored from it.
++      </Text>
++    );
++  }
++
++  if (state === 'interrupted') {
++    return (
++      <View style={styles.dangerBox}>
++        <TriangleAlert size={16} color={palette.bad} style={{ marginTop: 2 }} />
++        <Text style={styles.dangerText}>
++          The app stopped while securing this wallet's recovery phrase, so the
++          words are not stored on this device. Do not receive funds into this
++          wallet. If it holds any funds, move them to a newly created wallet
++          first, then delete this one.
++        </Text>
++      </View>
++    );
++  }
++
++  return (
++    <>
++      <View style={styles.sectionButton}>
++        <GhostButton
++          icon={Eye}
++          onPress={() =>
++            openPhraseOverlay({
++              walletId,
++              mode: 'reveal',
++              title: 'Recovery phrase',
++              doneLabel: 'Done',
++              onVerified:
++                state === 'pending' ? () => onStateChange('confirmed') : undefined,
++            })
++          }
++        >
++          Show recovery phrase
++        </GhostButton>
++      </View>
++      <ToggleRow
++        title="I've written down my recovery phrase"
++        subtitle={
++          state === 'confirmed'
++            ? 'Backup confirmed. You can still view the words with your password.'
++            : 'Verify two words from your paper copy to confirm backup and hide the banner.'
++        }
++        on={state === 'confirmed'}
++        onChange={(next) => {
++          if (next) {
++            openPhraseOverlay({
++              walletId,
++              mode: 'verify',
++              title: 'Verify recovery phrase',
++              doneLabel: 'Done',
++              onVerified: () => onStateChange('confirmed'),
++            });
++          } else {
++            onStateChange('pending');
++          }
++        }}
++      />
++    </>
++  );
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/phraseVault.test.mjs b/apps/rn-wallet-demo/src/wlwallet/phraseVault.test.mjs
+index 4766951..a83698b 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/phraseVault.test.mjs
++++ b/apps/rn-wallet-demo/src/wlwallet/phraseVault.test.mjs
+@@ -61,24 +61,59 @@ test('refuses to seal bad input or with a broken random source', async () => {
+ });
+ 
+ test('parseSealed rejects unknown or dangerous formats', () => {
+-  const ok = { v: 1, kdf: 'scrypt', N: 1024, r: 8, p: 1, salt: '00', nonce: '00', ct: '00' };
++  const ok = {
++    v: 1,
++    kdf: 'scrypt',
++    N: 1024,
++    r: 8,
++    p: 1,
++    salt: '00'.repeat(16),
++    nonce: '11'.repeat(24),
++    ct: '22'.repeat(32),
++  };
+   assert.doesNotThrow(() => parseSealed(JSON.stringify(ok)));
+   assert.throws(() => parseSealed(JSON.stringify({ ...ok, v: 2 })));
+   assert.throws(() => parseSealed(JSON.stringify({ ...ok, N: 2 ** 24 })));
++  assert.throws(() => parseSealed(JSON.stringify({ ...ok, N: 1000 })));
++  assert.throws(() => parseSealed(JSON.stringify({ ...ok, N: 512 })));
++  assert.throws(() => parseSealed(JSON.stringify({ ...ok, salt: '00' })));
++  assert.throws(() => parseSealed(JSON.stringify({ ...ok, nonce: '11' })));
++  assert.throws(() => parseSealed(JSON.stringify({ ...ok, ct: '22' })));
++  assert.throws(() => parseSealed(JSON.stringify({ ...ok, salt: 'zz'.repeat(16) })));
++  assert.throws(() => parseSealed(JSON.stringify({ ...ok, ct: 'abc' + '00'.repeat(16) })));
+   assert.throws(() => parseSealed('not json'));
+ });
+ 
++test('openPhrase distinguishes malformed hex from WrongPasswordError', async () => {
++  const bad = {
++    v: 1,
++    kdf: 'scrypt',
++    N: 1024,
++    r: 8,
++    p: 1,
++    salt: '00',
++    nonce: '11',
++    ct: '22',
++  };
++  await assert.rejects(
++    openPhrase({ sealed: bad, password: 'pw', walletId: 'w1' }),
++    (err) => !(err instanceof WrongPasswordError) && /unknown format/i.test(err.message),
++  );
++});
++
+ test('default scrypt cost is used when no params given', async () => {
+   const s = await sealPhrase({ words: WORDS, password: 'pw', walletId: 'w1', randomBytes: rnd });
+   assert.equal(s.N, 2 ** 15);
+   assert.deepEqual(await openPhrase({ sealed: s, password: 'pw', walletId: 'w1' }), WORDS);
+ });
+ 
+-test('policy: banner and delete guard only while pending', () => {
++test('policy: banner shows for pending and interrupted; delete guard only while pending', () => {
+   assert.equal(showBackupBanner('pending'), true);
++  assert.equal(showBackupBanner('interrupted'), true);
+   assert.equal(showBackupBanner('confirmed'), false);
+   assert.equal(showBackupBanner(undefined), false);
+   assert.equal(deleteNeedsPhraseGuard('pending'), true);
++  assert.equal(deleteNeedsPhraseGuard('interrupted'), false);
+   assert.equal(deleteNeedsPhraseGuard('confirmed'), false);
+   assert.equal(deleteNeedsPhraseGuard(null), false);
+ });
+diff --git a/apps/rn-wallet-demo/src/wlwallet/phraseVault.ts b/apps/rn-wallet-demo/src/wlwallet/phraseVault.ts
+index 1fb680b..a6ae25c 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/phraseVault.ts
++++ b/apps/rn-wallet-demo/src/wlwallet/phraseVault.ts
+@@ -27,10 +27,28 @@ const SECURE_OPTS: SecureStore.SecureStoreOptions = {
+   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+ };
+ 
++// beginPhraseSealing records an in-progress marker BEFORE sealing starts. If
++// the OS kills the app mid-seal, the next launch sees 'sealing', checks
++// SecureStore, and either self-heals to 'pending' (if the blob landed) or
++// surfaces 'interrupted' (so the user is warned instead of silently thinking
++// their wallet is backed up).
++export async function beginPhraseSealing(walletId: string): Promise<void> {
++  await AsyncStorage.setItem(stateKey(walletId), 'sealing');
++}
++
++// clearPhraseSealing removes a 'sealing' marker when sealing fails and the
++// caller falls back to the upfront BackupScreen (where the user writes the
++// words down directly).
++export async function clearPhraseSealing(walletId: string): Promise<void> {
++  await AsyncStorage.removeItem(stateKey(walletId)).catch(() => undefined);
++}
++
+ // storePhrase seals and stores the words, then marks the wallet 'pending'.
+-// It reads the blob back and opens it once before reporting success, so a
+-// storage layer that silently dropped or mangled the value is caught while
+-// the words are still in memory.
++// It reads the blob back from SecureStore and verifies exact byte-for-byte
++// identity plus schema validity before reporting success, catching any storage
++// drop/truncation without paying for a second scrypt pass (which halves the
++// crash window on mobile). On failure after writing SecureStore, the partial
++// blob is cleaned up so nothing is left orphaned.
+ export async function storePhrase(
+   walletId: string,
+   words: string[],
+@@ -42,16 +60,21 @@ export async function storePhrase(
+     walletId,
+     randomBytes: getRandomBytes,
+   });
+-  await SecureStore.setItemAsync(blobKey(walletId), JSON.stringify(sealed), SECURE_OPTS);
+-  const back = await SecureStore.getItemAsync(blobKey(walletId), SECURE_OPTS);
+-  if (!back) {
+-    throw new Error('Recovery phrase could not be stored.');
+-  }
+-  const check = await openPhrase({ sealed: parseSealed(back), password, walletId });
+-  if (check.join(' ') !== words.join(' ')) {
+-    throw new Error('Recovery phrase did not read back correctly.');
++  const serialized = JSON.stringify(sealed);
++  await SecureStore.setItemAsync(blobKey(walletId), serialized, SECURE_OPTS);
++  try {
++    const back = await SecureStore.getItemAsync(blobKey(walletId), SECURE_OPTS);
++    if (!back || back !== serialized) {
++      throw new Error('Recovery phrase did not read back correctly.');
++    }
++    parseSealed(back);
++    await AsyncStorage.setItem(stateKey(walletId), 'pending');
++  } catch (err) {
++    await SecureStore.deleteItemAsync(blobKey(walletId), SECURE_OPTS).catch(
++      () => undefined,
++    );
++    throw err;
+   }
+-  await AsyncStorage.setItem(stateKey(walletId), 'pending');
+ }
+ 
+ // revealPhrase returns the words for the right password; throws
+@@ -70,8 +93,32 @@ export async function revealPhrase(
+ 
+ export async function getPhraseState(walletId: string): Promise<PhraseBackup | null> {
+   const v = await AsyncStorage.getItem(stateKey(walletId));
++  if (v === 'pending' || v === 'confirmed' || v === 'interrupted') {
++    return v;
++  }
++  if (v === 'sealing') {
++    // Process was killed mid-seal. Recover cleanly if the blob landed in
++    // Keystore storage; otherwise surface 'interrupted' so the user sees a
++    // warning instead of silently using an unbacked wallet.
++    try {
++      const raw = await SecureStore.getItemAsync(blobKey(walletId), SECURE_OPTS);
++      if (raw) {
++        parseSealed(raw);
++        await AsyncStorage.setItem(stateKey(walletId), 'pending').catch(
++          () => undefined,
++        );
++        return 'pending';
++      }
++    } catch {
++      // Fall through to 'interrupted' on corrupt/unreadable blob.
++    }
++    await AsyncStorage.setItem(stateKey(walletId), 'interrupted').catch(
++      () => undefined,
++    );
++    return 'interrupted';
++  }
+ 
+-  return v === 'pending' || v === 'confirmed' ? v : null;
++  return null;
+ }
+ 
+ export async function setPhraseState(
+diff --git a/apps/rn-wallet-demo/src/wlwallet/phraseVaultCrypto.ts b/apps/rn-wallet-demo/src/wlwallet/phraseVaultCrypto.ts
+index 6643cdf..6bcd591 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/phraseVaultCrypto.ts
++++ b/apps/rn-wallet-demo/src/wlwallet/phraseVaultCrypto.ts
+@@ -88,9 +88,10 @@ export async function sealPhrase(args: {
+     throw new Error('Random source returned the wrong length.');
+   }
+   const key = await deriveKey(args.password, salt, params);
++  const plainBytes = utf8ToBytes(args.words.join(' '));
+   try {
+     const ct = xchacha20poly1305(key, nonce, aadFor(args.walletId)).encrypt(
+-      utf8ToBytes(args.words.join(' ')),
++      plainBytes,
+     );
+ 
+     return {
+@@ -102,23 +103,39 @@ export async function sealPhrase(args: {
+       ct: bytesToHex(ct),
+     };
+   } finally {
++    plainBytes.fill(0);
+     key.fill(0);
+   }
+ }
+ 
++const HEX_16_BYTES = /^[0-9a-f]{32}$/i;
++const HEX_24_BYTES = /^[0-9a-f]{48}$/i;
++const HEX_EVEN = /^[0-9a-f]+$/i;
++
++function isPowerOfTwo(n: number): boolean {
++  return n > 0 && (n & (n - 1)) === 0;
++}
++
+ export function parseSealed(raw: string): SealedPhrase {
+   const b = JSON.parse(raw) as SealedPhrase;
+   if (
+     b?.v !== VAULT_VERSION ||
+     b.kdf !== 'scrypt' ||
+     ![b.N, b.r, b.p].every((n) => Number.isInteger(n) && n > 0) ||
++    !isPowerOfTwo(b.N) ||
++    b.N < 1024 ||
+     // Upper bound so a corrupted blob cannot make scrypt allocate gigabytes.
+     b.N > 2 ** 20 ||
+     b.r > 16 ||
+     b.p > 4 ||
+     typeof b.salt !== 'string' ||
++    !HEX_16_BYTES.test(b.salt) ||
+     typeof b.nonce !== 'string' ||
+-    typeof b.ct !== 'string'
++    !HEX_24_BYTES.test(b.nonce) ||
++    typeof b.ct !== 'string' ||
++    b.ct.length < 32 ||
++    b.ct.length % 2 !== 0 ||
++    !HEX_EVEN.test(b.ct)
+   ) {
+     throw new Error('Stored recovery phrase is in an unknown format.');
+   }
+@@ -132,14 +149,28 @@ export async function openPhrase(args: {
+   walletId: string;
+ }): Promise<string[]> {
+   const { sealed } = args;
+-  const key = await deriveKey(args.password, hexToBytes(sealed.salt), sealed);
++  if (
++    !HEX_16_BYTES.test(sealed.salt) ||
++    !HEX_24_BYTES.test(sealed.nonce) ||
++    sealed.ct.length < 32 ||
++    sealed.ct.length % 2 !== 0 ||
++    !HEX_EVEN.test(sealed.ct)
++  ) {
++    throw new Error('Stored recovery phrase is in an unknown format.');
++  }
++  const saltBytes = hexToBytes(sealed.salt);
++  const nonceBytes = hexToBytes(sealed.nonce);
++  const ctBytes = hexToBytes(sealed.ct);
++  const key = await deriveKey(args.password, saltBytes, {
++    N: sealed.N,
++    r: sealed.r,
++    p: sealed.p,
++  });
+   let plain: Uint8Array;
+   try {
+-    plain = xchacha20poly1305(
+-      key,
+-      hexToBytes(sealed.nonce),
+-      aadFor(args.walletId),
+-    ).decrypt(hexToBytes(sealed.ct));
++    plain = xchacha20poly1305(key, nonceBytes, aadFor(args.walletId)).decrypt(
++      ctBytes,
++    );
+   } catch {
+     throw new WrongPasswordError();
+   } finally {
+@@ -156,13 +187,15 @@ export async function openPhrase(args: {
+ 
+ // ---- Policy (also pure, tested) ----
+ 
+-// PhraseBackup is stored on the wallet registry entry. Absent = this wallet
++// PhraseBackup is stored per wallet in AsyncStorage. Absent = this wallet
+ // never had a sealed phrase (restored, passkey, or created before this
+ // feature), so there is nothing to show later and no banner.
+-export type PhraseBackup = 'pending' | 'confirmed';
++// 'interrupted' = the app was killed mid-creation before the sealed phrase
++// finished writing to Keystore storage, so the user must be warned loudly.
++export type PhraseBackup = 'pending' | 'confirmed' | 'interrupted';
+ 
+ export function showBackupBanner(state: PhraseBackup | null | undefined): boolean {
+-  return state === 'pending';
++  return state === 'pending' || state === 'interrupted';
+ }
+ 
+ // A wallet whose phrase was never confirmed as written down must show it one
+diff --git a/apps/rn-wallet-demo/src/wlwallet/securityPolicy.test.mjs b/apps/rn-wallet-demo/src/wlwallet/securityPolicy.test.mjs
+new file mode 100644
+index 0000000..4bf53d8
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/securityPolicy.test.mjs
+@@ -0,0 +1,116 @@
++// Run from apps/rn-wallet-demo:
++//   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/securityPolicy.test.mjs
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { randomBytes } from 'node:crypto';
++import {
++  MIN_PASSWORD_LENGTH,
++  PASSKEY_ENROLLMENT_ENABLED,
++  pickVerificationIndices,
++  revealBackoffMs,
++  unwrapTypedUri,
++  validateNewPassword,
++  verifyWordAnswers,
++} from './securityPolicy.ts';
++
++const WORDS =
++  'abandon ability able about above absent absorb abstract absurd abuse access accident account accuse achieve acid acoustic acquire across act action actor actress actual'.split(
++    ' ',
++  );
++
++test('passkey enrollment stays disabled until WLWallet owns its package ID and domain', () => {
++  assert.equal(PASSKEY_ENROLLMENT_ENABLED, false);
++});
++
++test('validateNewPassword enforces minimum length and matching confirmation', () => {
++  assert.equal(MIN_PASSWORD_LENGTH, 8);
++  assert.deepEqual(validateNewPassword('', ''), {
++    ok: false,
++    reason: 'empty',
++    message: '',
++  });
++  const short = validateNewPassword('1234567', '1234567');
++  assert.equal(short.ok, false);
++  assert.equal(short.reason, 'tooShort');
++  assert.match(short.message, /8 characters/);
++
++  const mismatchHidden = validateNewPassword('12345678', '');
++  assert.deepEqual(mismatchHidden, {
++    ok: false,
++    reason: 'mismatch',
++    message: '',
++  });
++
++  const mismatchShown = validateNewPassword('12345678', '12345679');
++  assert.equal(mismatchShown.ok, false);
++  assert.equal(mismatchShown.reason, 'mismatch');
++  assert.match(mismatchShown.message, /do not match/i);
++
++  assert.deepEqual(validateNewPassword('12345678', '12345678'), { ok: true });
++});
++
++test('pickVerificationIndices returns two distinct sorted in-range indices', () => {
++  const rnd = (n) => new Uint8Array(randomBytes(n));
++  for (let i = 0; i < 50; i++) {
++    const [a, b] = pickVerificationIndices(24, rnd);
++    assert.ok(a >= 0 && a < 24);
++    assert.ok(b >= 0 && b < 24);
++    assert.ok(a < b);
++  }
++  // Deterministic check when random bytes collide on the same index.
++  let calls = 0;
++  const fixed = () => new Uint8Array([calls++ === 0 ? 5 : 5]);
++  const [x, y] = pickVerificationIndices(24, fixed);
++  assert.deepEqual([x, y], [5, 6]);
++  assert.throws(() => pickVerificationIndices(1, rnd));
++});
++
++test('verifyWordAnswers checks trimmed case-insensitive matches for both words', () => {
++  assert.equal(verifyWordAnswers(WORDS, [0, 23], ['abandon', 'actual']), true);
++  assert.equal(
++    verifyWordAnswers(WORDS, [0, 23], ['  ABANDON ', '\tActual\n']),
++    true,
++  );
++  assert.equal(verifyWordAnswers(WORDS, [0, 23], ['abandon', 'wrong']), false);
++  assert.equal(verifyWordAnswers(WORDS, [0, 23], ['actual', 'abandon']), false);
++  assert.equal(verifyWordAnswers(WORDS, [0, 0], ['abandon', 'abandon']), false);
++  assert.equal(verifyWordAnswers(WORDS, [-1, 2], ['abandon', 'able']), false);
++  assert.equal(verifyWordAnswers(WORDS, [0, 99], ['abandon', 'able']), false);
++});
++
++test('revealBackoffMs allows 3 free attempts then backs off exponentially to 30s', () => {
++  assert.equal(revealBackoffMs(0), 0);
++  assert.equal(revealBackoffMs(1), 0);
++  assert.equal(revealBackoffMs(3), 0);
++  assert.equal(revealBackoffMs(4), 2000);
++  assert.equal(revealBackoffMs(5), 4000);
++  assert.equal(revealBackoffMs(6), 8000);
++  assert.equal(revealBackoffMs(7), 16000);
++  assert.equal(revealBackoffMs(8), 30000);
++  assert.equal(revealBackoffMs(20), 30000);
++});
++
++test('unwrapTypedUri unwraps pasted lightning: and bitcoin: URIs without disrupting typing', () => {
++  assert.equal(unwrapTypedUri('bitcoin:'), null);
++  assert.equal(unwrapTypedUri('lightning:lnbc'), null);
++  assert.equal(unwrapTypedUri('bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4'), null);
++  assert.deepEqual(
++    unwrapTypedUri('LIGHTNING:lntbs10u1p0testinvoicepayload'),
++    { text: 'lntbs10u1p0testinvoicepayload', uriAmountBtc: null },
++  );
++  assert.deepEqual(
++    unwrapTypedUri('bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.005'),
++    {
++      text: 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx',
++      uriAmountBtc: '0.005',
++    },
++  );
++  assert.deepEqual(
++    unwrapTypedUri(
++      'bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?lightning=lntbs10u1p0unifiedinvoice',
++    ),
++    { text: 'lntbs10u1p0unifiedinvoice', uriAmountBtc: null },
++  );
++  // Unsupported payloads inside a URI (e.g. LNURL) must not be unwrapped into the field.
++  assert.equal(unwrapTypedUri('lightning:lnurl1dp68gurn8ghj7mrww4exctnv9e3k7mf0d3h82unvwqhhwctv'), null);
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/securityPolicy.ts b/apps/rn-wallet-demo/src/wlwallet/securityPolicy.ts
+new file mode 100644
+index 0000000..814681c
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/securityPolicy.ts
+@@ -0,0 +1,135 @@
++// WLWallet add-on: pure security and input-hygiene helpers (no React Native
++// imports, so everything here is unit-tested under node --test).
++import { parseScan } from './scanParse';
++
++// Passkey enrollment requires Digital Asset Links (/.well-known/assetlinks.json)
++// on a domain controlled by WLWallet vouching for WLWallet's package ID and
++// signing certificate. Until M3/M4 finalizes the package ID and domain, the
++// upstream RP (wavelength.lightning.engineering) rejects WLWallet-signed APKs.
++// Unlocking any existing passkey wallet stays enabled in UnlockScreen.
++export const PASSKEY_ENROLLMENT_ENABLED = false;
++
++// Minimum password length for NEW and RESTORED wallets. Existing wallets with
++// shorter passwords are never blocked on UnlockScreen or PhraseRevealModal.
++export const MIN_PASSWORD_LENGTH = 8;
++
++export type PasswordValidation =
++  | { ok: true }
++  | { ok: false; reason: 'empty' | 'tooShort' | 'mismatch'; message: string };
++
++export function validateNewPassword(
++  password: string,
++  confirm: string,
++): PasswordValidation {
++  if (password.length === 0) {
++    return { ok: false, reason: 'empty', message: '' };
++  }
++  if (password.length < MIN_PASSWORD_LENGTH) {
++    return {
++      ok: false,
++      reason: 'tooShort',
++      message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
++    };
++  }
++  if (confirm.length > 0 && password !== confirm) {
++    return {
++      ok: false,
++      reason: 'mismatch',
++      message: 'Passwords do not match.',
++    };
++  }
++  if (password !== confirm) {
++    return { ok: false, reason: 'mismatch', message: '' };
++  }
++  return { ok: true };
++}
++
++// pickVerificationIndices picks two distinct 0-based word indices (sorted
++// ascending) for the recovery-phrase spot check before confirming backup.
++export function pickVerificationIndices(
++  wordCount: number,
++  randomBytes: (n: number) => Uint8Array,
++): [number, number] {
++  if (!Number.isInteger(wordCount) || wordCount < 2) {
++    throw new Error('Need at least 2 words for backup verification.');
++  }
++  // Rejection-free enough for 12/24 words using 2-byte unbiased-ish mod, or
++  // direct rejection sampling so every index is strictly uniform.
++  const nextIndex = (max: number): number => {
++    const limit = Math.floor(256 / max) * max;
++    for (let attempt = 0; attempt < 64; attempt++) {
++      const b = randomBytes(1)[0];
++      if (b < limit) return b % max;
++    }
++    return randomBytes(1)[0] % max;
++  };
++  const first = nextIndex(wordCount);
++  let second = nextIndex(wordCount - 1);
++  if (second >= first) second += 1;
++  return first < second ? [first, second] : [second, first];
++}
++
++// verifyWordAnswers checks that both user-typed answers match the target words
++// (case-insensitive, surrounding whitespace ignored).
++export function verifyWordAnswers(
++  words: readonly string[],
++  indices: readonly [number, number],
++  answers: readonly [string, string],
++): boolean {
++  const [i0, i1] = indices;
++  if (
++    i0 < 0 ||
++    i1 < 0 ||
++    i0 >= words.length ||
++    i1 >= words.length ||
++    i0 === i1
++  ) {
++    return false;
++  }
++  const a0 = answers[0].trim().toLowerCase();
++  const a1 = answers[1].trim().toLowerCase();
++  return (
++    a0.length > 0 &&
++    a1.length > 0 &&
++    a0 === words[i0].trim().toLowerCase() &&
++    a1 === words[i1].trim().toLowerCase()
++  );
++}
++
++// revealBackoffMs returns the cooldown (ms) after `failedAttempts` consecutive
++// wrong password attempts in PhraseRevealModal. First 3 attempts have no delay
++// so honest typos are painless; subsequent misses back off exponentially up to
++// 30 seconds.
++const FREE_ATTEMPTS = 3;
++const BASE_BACKOFF_MS = 2_000;
++const MAX_BACKOFF_MS = 30_000;
++
++export function revealBackoffMs(failedAttempts: number): number {
++  if (!Number.isFinite(failedAttempts) || failedAttempts <= FREE_ATTEMPTS) {
++    return 0;
++  }
++  const step = Math.floor(failedAttempts - FREE_ATTEMPTS - 1);
++  return Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** step);
++}
++
++// unwrapTypedUri handles a user natively pasting a lightning: or bitcoin: URI
++// directly into the Send text field (bypassing WLWallet's Paste button). It
++// only unwraps once there is a plausible payload (>= 14 chars) so typing a
++// prefix character-by-character is never disrupted, and never applies BIP-21
++// amounts.
++export function unwrapTypedUri(
++  raw: string,
++): { text: string; uriAmountBtc: string | null } | null {
++  const trimmed = raw.trim();
++  if (!/^(lightning|bitcoin):/i.test(trimmed)) {
++    return null;
++  }
++  const parsed = parseScan(trimmed);
++  if (parsed.kind === 'invoice' && parsed.text.length >= 14) {
++    return { text: parsed.text, uriAmountBtc: null };
++  }
++  if (parsed.kind === 'address' && parsed.text.length >= 14) {
++    return { text: parsed.text, uriAmountBtc: parsed.uriAmountBtc };
++  }
++  return null;
++}

@@ -1,0 +1,1855 @@
+diff --git a/apps/rn-wallet-demo/App.tsx b/apps/rn-wallet-demo/App.tsx
+index 18de752..4a62be2 100644
+--- a/apps/rn-wallet-demo/App.tsx
++++ b/apps/rn-wallet-demo/App.tsx
+@@ -18,6 +18,7 @@ import { passkeyCeremony } from './src/lib/passkeyCeremony';
+ import { ThemeProvider, useTheme } from './src/theme/ThemeProvider';
+ import { WalletApp } from './src/WalletApp';
+ import { PhraseGuardProvider } from './src/wlwallet/PhraseBackup';
++import { DisplayPrefsProvider } from './src/wlwallet/displayPrefs';
+ 
+ // The engine is built once here and injected into the provider, which is
+ // transport-agnostic.
+@@ -67,11 +68,13 @@ export default function App() {
+   return (
+     <SafeAreaProvider>
+       <ThemeProvider>
+-        <WavelengthProvider engine={engine}>
+-          <PhraseGuardProvider>
+-            <Themed />
+-          </PhraseGuardProvider>
+-        </WavelengthProvider>
++        <DisplayPrefsProvider>
++          <WavelengthProvider engine={engine}>
++            <PhraseGuardProvider>
++              <Themed />
++            </PhraseGuardProvider>
++          </WavelengthProvider>
++        </DisplayPrefsProvider>
+       </ThemeProvider>
+     </SafeAreaProvider>
+   );
+diff --git a/apps/rn-wallet-demo/src/WalletApp.tsx b/apps/rn-wallet-demo/src/WalletApp.tsx
+index 9848187..0f72da1 100644
+--- a/apps/rn-wallet-demo/src/WalletApp.tsx
++++ b/apps/rn-wallet-demo/src/WalletApp.tsx
+@@ -48,6 +48,7 @@ import { SettingsScreen } from './screens/settings/SettingsScreen';
+ import { ExitScreen } from './screens/exit/ExitScreen';
+ import { PhraseBackupBanner, usePhraseDeleteGuard } from './wlwallet/PhraseBackup';
+ import { LabelsProvider, deleteLabels } from './wlwallet/labels';
++import { deleteLastReceive } from './wlwallet/displayPrefs';
+ import { showBackupBanner } from './wlwallet/phraseVaultCrypto';
+ import type { PhraseBackup } from './wlwallet/phraseVaultCrypto';
+ import {
+@@ -324,6 +325,7 @@ export function WalletApp() {
+       await removeWallet(entry.id);
+       await deletePhrase(entry.id);
+       await deleteLabels(entry.id);
++      await deleteLastReceive(entry.id);
+       refresh();
+     },
+     [activeEntry, stop, refresh],
+@@ -371,6 +373,7 @@ export function WalletApp() {
+     for (const w of all) {
+       await deletePhrase(w.id);
+       await deleteLabels(w.id);
++      await deleteLastReceive(w.id);
+     }
+     refresh();
+     setSelectedWalletId(null);
+@@ -782,7 +785,9 @@ export function WalletApp() {
+       <RecoveryBanner />
+       <ExitBanner onNavigate={setTab} />
+       {tab === 'home' ? <HomeScreen onNavigate={setTab} /> : null}
+-      {tab === 'receive' ? <ReceiveScreen onNavigate={setTab} /> : null}
++      {tab === 'receive' ? (
++        <ReceiveScreen onNavigate={setTab} walletId={activeEntry?.id ?? null} />
++      ) : null}
+       {tab === 'send' ? (
+         <SendScreen
+           onNavigate={setTab}
+diff --git a/apps/rn-wallet-demo/src/components/ActivityRow.tsx b/apps/rn-wallet-demo/src/components/ActivityRow.tsx
+index 5d735e4..4521867 100644
+--- a/apps/rn-wallet-demo/src/components/ActivityRow.tsx
++++ b/apps/rn-wallet-demo/src/components/ActivityRow.tsx
+@@ -8,6 +8,7 @@ import {
+   LogOut,
+   type LucideIcon,
+   Pencil,
++  Clock,
+   QrCode,
+   Zap,
+ } from 'lucide-react-native';
+@@ -19,6 +20,9 @@ import { useThemedStyles } from '../theme/useThemedStyles';
+ import { GhostButton, PrimaryButton } from './ui/Button';
+ import { useLabels } from '../wlwallet/labels';
+ import { LABEL_MAX, entryTitle } from '../wlwallet/labelsCore';
++import { useDisplayPrefs } from '../wlwallet/displayPrefs';
++import { ExpiryState, formatRemaining } from '../wlwallet/invoiceExpiry';
++import { useInvoiceExpiry } from '../wlwallet/useInvoiceExpiry';
+ import { CopyRow } from './ui/CopyRow';
+ import { QRCode } from './ui/QRCode';
+ 
+@@ -231,6 +235,17 @@ const makeStyles = (p: Palette) => ({
+   dialogActions: {
+     marginTop: 24,
+   },
++  expiry: {
++    alignItems: 'center' as const,
++    flexDirection: 'row' as const,
++    gap: 6,
++    marginTop: 12,
++  },
++  expiryText: {
++    flex: 1,
++    fontFamily: fonts.mono,
++    fontSize: 12,
++  },
+ });
+ 
+ // ActivityRow renders a single dense transaction line from an SDK Entry. The
+@@ -261,6 +276,8 @@ export function ActivityRow({ entry }: { entry: Entry }) {
+   const label = labels[entry.id];
+   const [labelOpen, setLabelOpen] = useState(false);
+   const sign = incoming ? '+' : '-';
++  // WLWallet: amounts follow the unit / hide-balances preference.
++  const { fmt, hidden } = useDisplayPrefs();
+   const title = entryTitle(
+     label,
+     entry.note,
+@@ -340,11 +357,11 @@ export function ActivityRow({ entry }: { entry: Entry }) {
+       </View>
+       <View style={styles.amountCol}>
+         <Text style={[styles.amount, { color: amountColor }]}>
+-          {sign}
+-          {formatSats(Math.abs(entry.amountSat ?? 0))}
++          {hidden ? '' : sign}
++          {fmt(entry.amountSat ?? 0)}
+         </Text>
+-        {entry.feeSat && entry.feeSat > 0 ? (
+-          <Text style={styles.fee}>fee {formatSats(entry.feeSat)}</Text>
++        {entry.feeSat && entry.feeSat > 0 && !hidden ? (
++          <Text style={styles.fee}>fee {fmt(entry.feeSat)}</Text>
+         ) : null}
+       </View>
+       {invoice ? (
+@@ -445,6 +462,28 @@ function LabelDialog({
+   );
+ }
+ 
++// InvoiceExpiryLine (WLWallet) shows how long a pending invoice stays
++// payable, ticking only while the dialog is open. An expired invoice says so,
++// so the user does not hand a dead QR to a payer. Nothing is shown when the
++// expiry cannot be read.
++function InvoiceExpiryLine({ e }: { e: ExpiryState }) {
++  const { palette } = useTheme();
++  const styles = useThemedStyles(makeStyles);
++  if (e.state === 'unknown') return null;
++  const warn = e.state !== 'live';
++  const color = e.state === 'expired' ? palette.bad : warn ? palette.warn : palette.muted;
++  return (
++    <View style={styles.expiry}>
++      <Clock size={12} color={color} />
++      <Text style={[styles.expiryText, { color }]}>
++        {e.state === 'expired'
++          ? 'Expired. It can no longer be paid; create a new invoice on Receive.'
++          : `Expires in ${formatRemaining(e.secondsLeft)}`}
++      </Text>
++    </View>
++  );
++}
++
+ // InvoiceDialog re-presents a pending Lightning receive the way the Receive
+ // screen first showed it (amount, QR, copyable invoice), so a payer can still
+ // be handed the request after the user has navigated away.
+@@ -461,6 +500,10 @@ function InvoiceDialog({
+ }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
++  // WLWallet: a dead invoice loses its QR and Share, so it cannot be handed
++  // to a payer by mistake.
++  const expiry = useInvoiceExpiry(invoice, open);
++  const expired = expiry.state === 'expired';
+ 
+   return (
+     <Modal
+@@ -485,12 +528,17 @@ function InvoiceDialog({
+               <Text style={styles.dialogUnit}> sats</Text>
+             </Text>
+           </View>
+-          <View style={styles.dialogQr}>
+-            <QRCode value={invoice} size={160} />
+-          </View>
+-          <View style={styles.dialogCopy}>
+-            <CopyRow label="Invoice" value={invoice} />
+-          </View>
++          <InvoiceExpiryLine e={expiry} />
++          {expired ? null : (
++            <>
++              <View style={styles.dialogQr}>
++                <QRCode value={invoice} size={160} />
++              </View>
++              <View style={styles.dialogCopy}>
++                <CopyRow label="Invoice" value={invoice} share />
++              </View>
++            </>
++          )}
+           <View style={styles.dialogActions}>
+             <GhostButton onPress={onClose}>Close</GhostButton>
+           </View>
+diff --git a/apps/rn-wallet-demo/src/components/ExitBanner.tsx b/apps/rn-wallet-demo/src/components/ExitBanner.tsx
+index a76e464..873a47e 100644
+--- a/apps/rn-wallet-demo/src/components/ExitBanner.tsx
++++ b/apps/rn-wallet-demo/src/components/ExitBanner.tsx
+@@ -2,7 +2,7 @@ import { Pressable, Text, View } from 'react-native';
+ import { ChevronRight, LogOut } from 'lucide-react-native';
+ import { useWalletExits } from '@lightninglabs/wavelength-react';
+ import type { AppTab } from './layout/nav';
+-import { formatSats } from '../lib/format';
++import { useDisplayPrefs } from '../wlwallet/displayPrefs';
+ import { Palette, fonts } from '../theme/tokens';
+ import { useTheme } from '../theme/ThemeProvider';
+ import { useThemedStyles } from '../theme/useThemedStyles';
+@@ -55,6 +55,7 @@ export function ExitBanner({
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+   const { summary } = useWalletExits();
++  const { fmt } = useDisplayPrefs();
+   if (!summary || summary.totalExits === 0) {
+     return null;
+   }
+@@ -75,7 +76,7 @@ export function ExitBanner({
+         </Text>
+         <Text style={styles.recovering}>
+           {' · '}
+-          {formatSats(summary.totalEstNetRecoveredSat)} sats recovering
++          {fmt(summary.totalEstNetRecoveredSat, true)} recovering
+         </Text>
+       </Text>
+       <View style={styles.track}>
+diff --git a/apps/rn-wallet-demo/src/components/ui/CopyRow.tsx b/apps/rn-wallet-demo/src/components/ui/CopyRow.tsx
+index 4c25ea6..3b589f5 100644
+--- a/apps/rn-wallet-demo/src/components/ui/CopyRow.tsx
++++ b/apps/rn-wallet-demo/src/components/ui/CopyRow.tsx
+@@ -2,16 +2,19 @@ import { Text, View } from 'react-native';
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { CopyButton } from './CopyButton';
++import { ShareButton } from '../../wlwallet/ShareButton';
+ 
+ const makeStyles = (p: Palette) => ({
+   head: {
+     alignItems: 'center' as const,
++    gap: 8,
+     flexDirection: 'row' as const,
+     justifyContent: 'space-between' as const,
+     marginBottom: 6,
+   },
+   label: {
+     color: p.muted,
++    flex: 1,
+     fontFamily: fonts.sansMedium,
+     fontSize: 12,
+   },
+@@ -30,13 +33,23 @@ const makeStyles = (p: Palette) => ({
+ });
+ 
+ // CopyRow shows a labelled monospace value with an inline copy control.
+-export function CopyRow({ label, value }: { label: string; value: string }) {
++// WLWallet: `share` adds a Share button (Android share sheet) beside Copy.
++export function CopyRow({
++  label,
++  value,
++  share = false,
++}: {
++  label: string;
++  value: string;
++  share?: boolean;
++}) {
+   const styles = useThemedStyles(makeStyles);
+ 
+   return (
+     <View>
+       <View style={styles.head}>
+         <Text style={styles.label}>{label}</Text>
++        {share ? <ShareButton value={value} title={`Share ${label.toLowerCase()}`} /> : null}
+         <CopyButton value={value} />
+       </View>
+       <View style={styles.valueBox}>
+diff --git a/apps/rn-wallet-demo/src/screens/activity/ActivityScreen.tsx b/apps/rn-wallet-demo/src/screens/activity/ActivityScreen.tsx
+index e43145d..d5c9d0c 100644
+--- a/apps/rn-wallet-demo/src/screens/activity/ActivityScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/activity/ActivityScreen.tsx
+@@ -1,4 +1,6 @@
+-import { RefreshControl, ScrollView, Text, View } from 'react-native';
++import { useState } from 'react';
++import { Pressable, RefreshControl, ScrollView, Text, TextInput, View } from 'react-native';
++import { Search, X } from 'lucide-react-native';
+ import {
+   Entry,
+   useWalletActivity,
+@@ -14,6 +16,12 @@ import { dayLabel } from '../../lib/format';
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
++import { useLabels } from '../../wlwallet/labels';
++import {
++  ACTIVITY_FILTERS,
++  ActivityFilter,
++  filterActivity,
++} from '../../wlwallet/activityFilter';
+ 
+ // groupByDay buckets entries into ordered day groups, preserving the incoming
+ // (newest-first) order within and across groups.
+@@ -52,6 +60,53 @@ const makeStyles = (p: Palette) => ({
+     paddingVertical: 24,
+     textAlign: 'center' as const,
+   },
++  // WLWallet: search + filter chips.
++  searchRow: {
++    alignItems: 'center' as const,
++    backgroundColor: p.well,
++    borderColor: p.border,
++    borderWidth: 1,
++    flexDirection: 'row' as const,
++    gap: 8,
++    paddingHorizontal: 12,
++  },
++  searchInput: {
++    color: p.text,
++    flex: 1,
++    fontFamily: fonts.sans,
++    fontSize: 14,
++    paddingVertical: 10,
++  },
++  chips: {
++    flexDirection: 'row' as const,
++    flexWrap: 'wrap' as const,
++    gap: 8,
++    marginTop: 12,
++  },
++  chip: {
++    borderColor: p.border,
++    borderWidth: 1,
++    paddingHorizontal: 10,
++    paddingVertical: 5,
++  },
++  chipOn: {
++    backgroundColor: p.well,
++    borderColor: p.teal,
++  },
++  chipText: {
++    color: p.muted,
++    fontFamily: fonts.sansMedium,
++    fontSize: 12,
++  },
++  chipTextOn: {
++    color: p.text,
++  },
++  count: {
++    color: p.faint,
++    fontFamily: fonts.sans,
++    fontSize: 12,
++    marginTop: 10,
++  },
+ });
+ 
+ // ActivityScreen lists the full transaction history grouped by day, one band
+@@ -68,7 +123,14 @@ export function ActivityScreen({
+   const styles = useThemedStyles(makeStyles);
+   const activity = useWalletActivity();
+   const { refresh, refreshPending, refreshError } = useWalletRefresh();
+-  const groups = groupByDay(activity);
++  // WLWallet: search (label, note, counterparty, amount) and a kind/status
++  // filter. Local to this visit; nothing is stored.
++  const { labels } = useLabels();
++  const [query, setQuery] = useState('');
++  const [filter, setFilter] = useState<ActivityFilter>('all');
++  const narrowing = query.trim() !== '' || filter !== 'all';
++  const shown = narrowing ? filterActivity(activity, labels, filter, query) : activity;
++  const groups = groupByDay(shown);
+ 
+   const onRefresh = () => {
+     void refresh().catch(() => undefined);
+@@ -91,6 +153,55 @@ export function ActivityScreen({
+         accent="teal"
+         onBack={() => onNavigate('home')}
+       />
++      {activity.length > 0 ? (
++        <Band>
++          <View style={styles.searchRow}>
++            <Search size={14} color={palette.muted} />
++            <TextInput
++              value={query}
++              onChangeText={setQuery}
++              placeholder="Search label, note, amount"
++              placeholderTextColor={palette.faint}
++              autoCapitalize="none"
++              autoCorrect={false}
++              returnKeyType="search"
++              style={styles.searchInput}
++              accessibilityLabel="Search activity"
++            />
++            {query ? (
++              <Pressable
++                onPress={() => setQuery('')}
++                hitSlop={8}
++                accessibilityRole="button"
++                accessibilityLabel="Clear search"
++              >
++                <X size={14} color={palette.muted} />
++              </Pressable>
++            ) : null}
++          </View>
++          <View style={styles.chips}>
++            {ACTIVITY_FILTERS.map((f) => {
++              const on = filter === f.value;
++              return (
++                <Pressable
++                  key={f.value}
++                  onPress={() => setFilter(f.value)}
++                  style={[styles.chip, on && styles.chipOn]}
++                  accessibilityRole="button"
++                  accessibilityState={{ selected: on }}
++                >
++                  <Text style={[styles.chipText, on && styles.chipTextOn]}>{f.label}</Text>
++                </Pressable>
++              );
++            })}
++          </View>
++          {narrowing ? (
++            <Text style={styles.count}>
++              {shown.length} of {activity.length}
++            </Text>
++          ) : null}
++        </Band>
++      ) : null}
+       {refreshError ? (
+         <Band>
+           <InlineError message={refreshError.message} />
+@@ -98,7 +209,9 @@ export function ActivityScreen({
+       ) : null}
+       {groups.length === 0 ? (
+         <Band>
+-          <Text style={styles.empty}>No activity yet.</Text>
++          <Text style={styles.empty}>
++            {activity.length > 0 ? 'No payments match.' : 'No activity yet.'}
++          </Text>
+         </Band>
+       ) : (
+         groups.map((group, gi) => (
+diff --git a/apps/rn-wallet-demo/src/screens/home/Composition.tsx b/apps/rn-wallet-demo/src/screens/home/Composition.tsx
+index 9617ebf..a1e5f23 100644
+--- a/apps/rn-wallet-demo/src/screens/home/Composition.tsx
++++ b/apps/rn-wallet-demo/src/screens/home/Composition.tsx
+@@ -5,7 +5,8 @@ import {
+   BucketKey,
+   compositionBuckets,
+ } from '../../lib/balance';
+-import { formatSats, pct } from '../../lib/format';
++import { pct } from '../../lib/format';
++import { useDisplayPrefs } from '../../wlwallet/displayPrefs';
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+@@ -60,6 +61,7 @@ const makeStyles = (p: Palette) => ({
+ export function Composition({ balance }: { balance: Balance | null }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
++  const { fmt } = useDisplayPrefs();
+   // Bucket tones map to the palette (the web uses CSS variables for this).
+   // Spendable VTXO is teal (the Ark identity color), incoming is sky, outgoing
+   // is orange, and the credit rails derive from teal and muted.
+@@ -96,7 +98,7 @@ export function Composition({ balance }: { balance: Balance | null }) {
+                 <View style={[styles.bucketDot, { backgroundColor: tone[b.key] }]} />
+                 <Text style={styles.bucketLabel}>{b.label}</Text>
+               </View>
+-              <Text style={styles.bucketValue}>{formatSats(b.sat)}</Text>
++              <Text style={styles.bucketValue}>{fmt(b.sat)}</Text>
+             </View>
+             <Text style={styles.bucketPct}>{pct(b.sat, total).toFixed(1)}%</Text>
+           </View>
+diff --git a/apps/rn-wallet-demo/src/screens/home/HomeScreen.tsx b/apps/rn-wallet-demo/src/screens/home/HomeScreen.tsx
+index d874830..de71ec8 100644
+--- a/apps/rn-wallet-demo/src/screens/home/HomeScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/home/HomeScreen.tsx
+@@ -1,10 +1,12 @@
+ import { useCallback, useState } from 'react';
+-import { Pressable, ScrollView, Text, View } from 'react-native';
++import { Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
+ import {
+   ArrowDownLeft,
+   ArrowDownToLine,
+   ArrowUpRight,
+   ChevronRight,
++  Eye,
++  EyeOff,
+   Layers,
+   Lock,
+   type LucideIcon,
+@@ -41,7 +43,7 @@ import {
+   pendingOutSat,
+ } from '../../lib/balance';
+ import { errorMessage } from '../../lib/errors';
+-import { formatBtc, formatSats } from '../../lib/format';
++import { formatSats } from '../../lib/format';
+ import { statusLabel } from '../../lib/phase';
+ import { usePollWhileWaiting } from '../../lib/usePollWhileWaiting';
+ import { Palette, fonts } from '../../theme/tokens';
+@@ -50,6 +52,8 @@ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { Composition } from './Composition';
+ import { OnChainBalance } from './OnChainBalance';
+ import { RefreshHealthBadge } from '../../wlwallet/RefreshHealthBadge';
++import { useDisplayPrefs } from '../../wlwallet/displayPrefs';
++import { formatAmount } from '../../wlwallet/displayPrefsCore';
+ 
+ const makeStyles = (p: Palette) => ({
+   heroHead: {
+@@ -130,6 +134,9 @@ const makeStyles = (p: Palette) => ({
+     justifyContent: 'center' as const,
+     width: 36,
+   },
++  heroButtons: {
++    flexDirection: 'row' as const,
++  },
+   bandHead: {
+     alignItems: 'center' as const,
+     flexDirection: 'row' as const,
+@@ -290,9 +297,21 @@ export function HomeScreen({
+   const loading = balance === null && activity.length === 0;
+   // Value comes from the balance, history from the activity: never mixed.
+   const funded = hasAnyValue(balance) || activity.length > 0;
++  const { palette } = useTheme();
+ 
+   return (
+-    <ScrollView>
++    // WLWallet: pull to refresh, same as Activity. It runs the same
++    // refresh() as the hero's refresh button.
++    <ScrollView
++      refreshControl={
++        <RefreshControl
++          refreshing={refreshPending}
++          onRefresh={onRefresh}
++          tintColor={palette.accent}
++          colors={[palette.accent]}
++        />
++      }
++    >
+       <PageHead
+         title="Overview"
+         subtitle="Your self-custodial wallet balance and pending flows."
+@@ -376,6 +395,11 @@ function BalanceBand({
+   const amount = balanceSat(balance);
+   const incoming = pendingInSat(balance);
+   const outgoing = pendingOutSat(balance);
++  // WLWallet: unit (sats/BTC) and hide-balances preferences. Tapping the
++  // amount or the eye toggles hiding.
++  const { unit, hidden, setHidden, fmt, unitText } = useDisplayPrefs();
++  const other = unit === 'btc' ? 'sats' : 'btc';
++  const toggleHidden = () => setHidden(!hidden);
+ 
+   return (
+     <Band tinted>
+@@ -384,29 +408,52 @@ function BalanceBand({
+           <View style={styles.selfCustodyDot} />
+           <Text style={styles.selfCustodyText}>Self-custody</Text>
+         </View>
+-        <Pressable
+-          onPress={onRefresh}
+-          disabled={refreshBusy}
+-          style={styles.refresh}
+-          accessibilityLabel="Refresh"
+-        >
+-          <RefreshCw
+-            size={16}
+-            color={refreshBusy ? palette.faint : palette.muted}
+-          />
+-        </Pressable>
+-      </View>
+-      <View style={styles.amountRow}>
+-        <Text style={styles.amount}>{formatSats(amount)}</Text>
+-        <Text style={styles.amountUnit}>sats</Text>
++        <View style={styles.heroButtons}>
++          <Pressable
++            onPress={toggleHidden}
++            style={styles.refresh}
++            accessibilityRole="button"
++            accessibilityLabel={hidden ? 'Show balances' : 'Hide balances'}
++          >
++            {hidden ? (
++              <EyeOff size={16} color={palette.muted} />
++            ) : (
++              <Eye size={16} color={palette.muted} />
++            )}
++          </Pressable>
++          <Pressable
++            onPress={onRefresh}
++            disabled={refreshBusy}
++            style={styles.refresh}
++            accessibilityLabel="Refresh"
++          >
++            <RefreshCw
++              size={16}
++              color={refreshBusy ? palette.faint : palette.muted}
++            />
++          </Pressable>
++        </View>
+       </View>
++      <Pressable
++        onPress={toggleHidden}
++        style={styles.amountRow}
++        accessibilityRole="button"
++        accessibilityLabel={
++          hidden ? 'Balance hidden. Tap to show' : `Balance ${fmt(amount, true)}. Tap to hide`
++        }
++      >
++        <Text style={styles.amount}>{fmt(amount)}</Text>
++        <Text style={styles.amountUnit}>{unitText}</Text>
++      </Pressable>
+       <View style={styles.subRow}>
+-        <Text style={styles.subBtc}>{formatBtc(amount)} BTC</Text>
++        <Text style={styles.subBtc}>
++          {formatAmount(amount, other, { hidden, suffix: true })}
++        </Text>
+         {incoming > 0 ? (
+-          <Text style={styles.subIn}>+{formatSats(incoming)} incoming</Text>
++          <Text style={styles.subIn}>+{fmt(incoming)} incoming</Text>
+         ) : null}
+         {outgoing > 0 ? (
+-          <Text style={styles.subOut}>-{formatSats(outgoing)} outgoing</Text>
++          <Text style={styles.subOut}>-{fmt(outgoing)} outgoing</Text>
+         ) : null}
+       </View>
+       <View style={styles.actions}>
+diff --git a/apps/rn-wallet-demo/src/screens/home/OnChainBalance.tsx b/apps/rn-wallet-demo/src/screens/home/OnChainBalance.tsx
+index 1a61af3..65d70a6 100644
+--- a/apps/rn-wallet-demo/src/screens/home/OnChainBalance.tsx
++++ b/apps/rn-wallet-demo/src/screens/home/OnChainBalance.tsx
+@@ -6,7 +6,7 @@ import {
+   useWalletDeposit,
+   useWalletSweep,
+ } from '@lightninglabs/wavelength-react';
+-import { formatSats } from '../../lib/format';
++import { useDisplayPrefs } from '../../wlwallet/displayPrefs';
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+@@ -56,6 +56,7 @@ const makeStyles = (p: Palette) => ({
+ export function OnChainBalance({ balance }: { balance: Balance | null }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
++  const { fmt } = useDisplayPrefs();
+   const { deposit } = useWalletDeposit();
+   const { sweep } = useWalletSweep();
+   const addressRef = useRef('');
+@@ -109,7 +110,7 @@ export function OnChainBalance({ balance }: { balance: Balance | null }) {
+         <Text style={styles.labelText}>On-chain wallet</Text>
+         <Text style={styles.labelHint}>backing balance</Text>
+       </View>
+-      <Text style={styles.value}>{formatSats(onchainSat)} sats</Text>
++      <Text style={styles.value}>{fmt(onchainSat, true)}</Text>
+     </View>
+   );
+ }
+diff --git a/apps/rn-wallet-demo/src/screens/receive/ReceiveScreen.tsx b/apps/rn-wallet-demo/src/screens/receive/ReceiveScreen.tsx
+index 1958905..1024829 100644
+--- a/apps/rn-wallet-demo/src/screens/receive/ReceiveScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/receive/ReceiveScreen.tsx
+@@ -1,6 +1,6 @@
+-import { useState } from 'react';
+-import { ScrollView, Text, View } from 'react-native';
+-import { AlertTriangle, CheckCircle2, Layers, Zap } from 'lucide-react-native';
++import { useEffect, useRef, useState } from 'react';
++import { Pressable, ScrollView, Text, View } from 'react-native';
++import { AlertTriangle, CheckCircle2, Clock, Layers, Zap } from 'lucide-react-native';
+ import {
+   useWalletActivity,
+   useWalletBalance,
+@@ -26,6 +26,13 @@ import {
+ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
++import { loadLastReceive, saveLastReceive } from '../../wlwallet/displayPrefs';
++import { RECEIVE_PRESETS, parseSatInput } from '../../wlwallet/displayPrefsCore';
++import { formatRemaining } from '../../wlwallet/invoiceExpiry';
++import { useInvoiceExpiry } from '../../wlwallet/useInvoiceExpiry';
++
++// The upstream default invoice amount, used until this wallet has created one.
++const DEFAULT_RECEIVE_SAT = 1000;
+ 
+ type Tab = 'lightning' | 'onchain';
+ 
+@@ -84,6 +91,50 @@ const makeStyles = (p: Palette) => ({
+     fontSize: 26,
+     fontWeight: '600' as const,
+   },
++  // WLWallet: amount presets and the invoice expiry line.
++  presets: {
++    flexDirection: 'row' as const,
++    flexWrap: 'wrap' as const,
++    gap: 8,
++    marginTop: -6,
++  },
++  preset: {
++    borderColor: p.border,
++    borderWidth: 1,
++    paddingHorizontal: 10,
++    paddingVertical: 6,
++  },
++  presetOn: {
++    backgroundColor: p.well,
++    borderColor: p.sky,
++  },
++  presetText: {
++    color: p.muted,
++    fontFamily: fonts.mono,
++    fontSize: 12,
++  },
++  presetTextOn: {
++    color: p.text,
++  },
++  fieldError: {
++    color: p.bad,
++    fontFamily: fonts.sans,
++    fontSize: 12,
++    marginTop: -8,
++  },
++  expiry: {
++    alignItems: 'center' as const,
++    flexDirection: 'row' as const,
++    gap: 6,
++  },
++  expiryText: {
++    color: p.muted,
++    fontFamily: fonts.mono,
++    fontSize: 12,
++  },
++  expirySoon: {
++    color: p.warn,
++  },
+ });
+ 
+ // ReceiveScreen offers a Lightning invoice (amount + memo) or an on-chain
+@@ -93,8 +144,11 @@ const makeStyles = (p: Palette) => ({
+ // which flips the QR to a received confirmation without any manual refresh.
+ export function ReceiveScreen({
+   onNavigate,
++  walletId,
+ }: {
+   onNavigate: (tab: AppTab) => void;
++  // WLWallet: the open wallet, for its remembered invoice amount.
++  walletId: string | null;
+ }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+@@ -103,7 +157,14 @@ export function ReceiveScreen({
+   const { receive, receivePending, receiveError } = useWalletReceive();
+   const { deposit, depositPending, depositError } = useWalletDeposit();
+   const [tab, setTab] = useState<Tab>('lightning');
+-  const [amount, setAmount] = useState('1000');
++  const [amount, setAmountState] = useState(String(DEFAULT_RECEIVE_SAT));
++  // WLWallet: once the user edits the amount, a late read of the remembered
++  // amount must not overwrite it.
++  const amountTouched = useRef(false);
++  const setAmount = (next: string) => {
++    amountTouched.current = true;
++    setAmountState(next);
++  };
+   const [memo, setMemo] = useState('');
+   const [invoice, setInvoice] = useState('');
+   const [address, setAddress] = useState('');
+@@ -117,6 +178,23 @@ export function ReceiveScreen({
+     onchain: '',
+   });
+ 
++  // WLWallet: prefill the last amount this wallet asked for.
++  useEffect(() => {
++    if (!walletId) return;
++    let live = true;
++    void loadLastReceive(walletId).then((sat) => {
++      if (live && sat !== null && !amountTouched.current) {
++        setAmountState(String(sat));
++      }
++    });
++    return () => {
++      live = false;
++    };
++  }, [walletId]);
++
++  const amountSat = parseSatInput(amount);
++  const amountInvalid = amountSat === null;
++
+   const isLn = tab === 'lightning';
+   // The QR block only appears once a value has been generated.
+   const result = isLn ? invoice : address;
+@@ -145,6 +223,13 @@ export function ReceiveScreen({
+       ? match
+       : undefined;
+ 
++  // WLWallet: invoice expiry countdown. The expiry is read from the invoice
++  // itself (BOLT-11 timestamp + x tag). Ticks once a second only while an
++  // unsettled invoice is on screen; a payment that lands wins over expiry.
++  const lnWaiting = isLn && Boolean(invoice) && !settled && !failed;
++  const expiry = useInvoiceExpiry(invoice, lnWaiting);
++  const expired = expiry.state === 'expired';
++
+   // On-chain boarding deposits are not pushed on the activity stream, so poll
+   // while an on-chain address is shown and not yet detected. Once a pending
+   // on-chain entry exists, the app-level poll takes over tracking it, so stop
+@@ -170,15 +255,19 @@ export function ReceiveScreen({
+   }
+ 
+   async function createInvoice() {
++    if (amountSat === null) return;
+     setLocalError('');
+     trackEntry('lightning', '');
+     try {
+       const next = await receive({
+-        amountSat: Number(amount) || 0,
++        amountSat,
+         memo: memo || undefined,
+       });
+       setInvoice(next.invoice);
+       trackEntry('lightning', next.entry.id);
++      if (walletId && amountSat > 0) {
++        void saveLastReceive(walletId, amountSat);
++      }
+     } catch (err) {
+       setLocalError(errorMessage(err));
+     }
+@@ -229,6 +318,28 @@ export function ReceiveScreen({
+               onChange={setAmount}
+               mono
+             />
++            {amountInvalid ? (
++              <Text style={styles.fieldError}>Enter a whole number of sats.</Text>
++            ) : null}
++            <View style={styles.presets}>
++              {RECEIVE_PRESETS.map((sat) => {
++                const on = amountSat === sat;
++                return (
++                  <Pressable
++                    key={sat}
++                    onPress={() => setAmount(String(sat))}
++                    style={[styles.preset, on && styles.presetOn]}
++                    accessibilityRole="button"
++                    accessibilityLabel={`${formatSats(sat)} sats`}
++                    accessibilityState={{ selected: on }}
++                  >
++                    <Text style={[styles.presetText, on && styles.presetTextOn]}>
++                      {formatSats(sat)}
++                    </Text>
++                  </Pressable>
++                );
++              })}
++            </View>
+             <Field label="Memo" value={memo} onChange={setMemo} autoCapitalize="sentences" />
+           </View>
+         ) : (
+@@ -242,7 +353,12 @@ export function ReceiveScreen({
+ 
+         <View style={styles.action}>
+           {isLn ? (
+-            <PrimaryButton icon={Zap} onPress={() => void createInvoice()} busy={receivePending}>
++            <PrimaryButton
++              icon={Zap}
++              onPress={() => void createInvoice()}
++              busy={receivePending}
++              disabled={amountInvalid}
++            >
+               {receivePending
+                 ? 'Creating invoice…'
+                 : invoice
+@@ -294,6 +410,18 @@ export function ReceiveScreen({
+             <GhostButton onPress={() => onNavigate('home')}>Done</GhostButton>
+           </View>
+         </Band>
++      ) : expired ? (
++        // WLWallet: never leave a dead QR on screen. A payer could still
++        // scan it and get a confusing failure from their own wallet.
++        <Band tinted>
++          <View style={styles.received}>
++            <Clock size={40} color={palette.warn} />
++            <Text style={styles.receivedTitle}>Invoice expired</Text>
++            <Text style={styles.waiting}>
++              It can no longer be paid. Tap Create another above for a new one.
++            </Text>
++          </View>
++        </Band>
+       ) : result ? (
+         <Band tinted>
+           <View style={styles.result}>
+@@ -302,8 +430,22 @@ export function ReceiveScreen({
+               <CopyRow
+                 label={isLn ? 'Invoice' : 'Boarding address'}
+                 value={result}
++                share
+               />
+             </View>
++            {expiry.state === 'live' || expiry.state === 'soon' ? (
++              <View style={styles.expiry} accessibilityLiveRegion="none">
++                <Clock
++                  size={12}
++                  color={expiry.state === 'soon' ? palette.warn : palette.muted}
++                />
++                <Text
++                  style={[styles.expiryText, expiry.state === 'soon' && styles.expirySoon]}
++                >
++                  Expires in {formatRemaining(expiry.secondsLeft)}
++                </Text>
++              </View>
++            ) : null}
+             <Text style={styles.waiting}>
+               Waiting for payment. This updates automatically.
+             </Text>
+diff --git a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+index 90e1485..3cd7a3e 100644
+--- a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+@@ -1,6 +1,16 @@
+ import { useEffect, useRef, useState } from 'react';
+ import { Pressable, ScrollView, Text, TextInput, View } from 'react-native';
+-import { AlertTriangle, ArrowRight, Check, Info, Link2, ScanLine, Zap } from 'lucide-react-native';
++import * as Clipboard from 'expo-clipboard';
++import {
++  AlertTriangle,
++  ArrowRight,
++  Check,
++  ClipboardPaste,
++  Info,
++  Link2,
++  ScanLine,
++  Zap,
++} from 'lucide-react-native';
+ import {
+   PrepareSendResult,
+   SendRequest,
+@@ -25,7 +35,8 @@ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { QuoteReview } from './QuoteReview';
+ import { QrScanner } from './QrScanner';
+ import { checkInvoice } from '../../wlwallet/invoiceCheck';
+-import { parseScan } from '../../wlwallet/scanParse';
++import { parsePaste } from '../../wlwallet/pasteCore';
++import { ScanResult, parseScan } from '../../wlwallet/scanParse';
+ import { amountOverBalance } from '../../wlwallet/sendFit';
+ 
+ // nowSeconds is the unix clock the quote countdown compares against.
+@@ -184,6 +195,11 @@ const makeStyles = (p: Palette) => ({
+   actionButton: {
+     flex: 1,
+   },
++  // WLWallet: Scan and Paste side by side.
++  inputActions: {
++    flexDirection: 'row' as const,
++    gap: 12,
++  },
+ });
+ 
+ // SendScreen walks a payment through form -> quote -> sent. Step one collects
+@@ -215,6 +231,7 @@ export function SendScreen({
+   // scanNote is a one-line message about the last scan (unsupported code, or a
+   // bitcoin: URI amount the user must type themselves). Cleared on edit.
+   const [scanNote, setScanNote] = useState('');
++  const [pasting, setPasting] = useState(false);
+   const [amount, setAmount] = useState('');
+   const [sweepAll, setSweepAll] = useState(false);
+   const [note, setNote] = useState('');
+@@ -414,6 +431,44 @@ export function SendScreen({
+     }
+   }
+ 
++  // applyScan fills the destination from a parsed QR or clipboard text. Same
++  // rules for both: unsupported codes are explained and not filled in, and a
++  // bitcoin: URI amount is never applied. Nothing is quoted or paid here.
++  function applyScan(r: ScanResult, source: 'QR code' | 'clipboard') {
++    if (r.kind === 'unsupported') {
++      setScanNote(r.reason);
++      return;
++    }
++    setDest(r.text);
++    setScanNote(
++      r.kind === 'address' && r.uriAmountBtc
++        ? `The ${source} requested ${r.uriAmountBtc} BTC. Amounts are not filled in automatically: check it and type it below.`
++        : '',
++    );
++  }
++
++  // WLWallet: Paste reads the clipboard only on this tap. Android 13+ shows
++  // its own "pasted from clipboard" notice; we never read it in the
++  // background.
++  async function pasteFromClipboard() {
++    if (pasting) return;
++    setPasting(true);
++    try {
++      const r = parsePaste(await Clipboard.getStringAsync());
++      if (r.kind === 'empty') {
++        setScanNote('The clipboard is empty, or holds something other than text.');
++      } else if (r.kind === 'tooLong') {
++        setScanNote('The clipboard text is too long to be an invoice or address.');
++      } else {
++        applyScan(r, 'clipboard');
++      }
++    } catch {
++      setScanNote('Could not read the clipboard. Long-press the field and paste instead.');
++    } finally {
++      setPasting(false);
++    }
++  }
++
+   function reset() {
+     setSent(null);
+     setQuote(null);
+@@ -560,24 +615,28 @@ export function SendScreen({
+               style={styles.destInput}
+             />
+           </View>
+-          <GhostButton icon={ScanLine} onPress={() => setScanning(true)}>
+-            Scan QR
+-          </GhostButton>
++          <View style={styles.inputActions}>
++            <View style={styles.actionButton}>
++              <GhostButton icon={ScanLine} onPress={() => setScanning(true)}>
++                Scan QR
++              </GhostButton>
++            </View>
++            <View style={styles.actionButton}>
++              <GhostButton
++                icon={ClipboardPaste}
++                onPress={() => void pasteFromClipboard()}
++                busy={pasting}
++              >
++                Paste
++              </GhostButton>
++            </View>
++          </View>
+           <QrScanner
+             open={scanning}
+             onClose={() => setScanning(false)}
+             onScan={(r) => {
+               setScanning(false);
+-              if (r.kind === 'unsupported') {
+-                setScanNote(r.reason);
+-                return;
+-              }
+-              setDest(r.text);
+-              setScanNote(
+-                r.kind === 'address' && r.uriAmountBtc
+-                  ? `The QR code requested ${r.uriAmountBtc} BTC. Amounts are not filled in automatically: check it and type it below.`
+-                  : '',
+-              );
++              applyScan(r, 'QR code');
+             }}
+           />
+ 
+diff --git a/apps/rn-wallet-demo/src/screens/settings/SettingsScreen.tsx b/apps/rn-wallet-demo/src/screens/settings/SettingsScreen.tsx
+index 9be86c5..472a2cc 100644
+--- a/apps/rn-wallet-demo/src/screens/settings/SettingsScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/settings/SettingsScreen.tsx
+@@ -2,6 +2,7 @@ import { useState } from 'react';
+ import { Pressable, ScrollView, Text, View } from 'react-native';
+ import {
+   ArrowLeftRight,
++  Bitcoin,
+   ChevronDown,
+   ChevronRight,
+   ChevronUp,
+@@ -34,6 +35,8 @@ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { RecoveryPhraseSection } from '../../wlwallet/PhraseBackup';
+ import { APP_NAME, WAVELENGTH_SDK, versionLabel } from '../../wlwallet/version';
++import { useDisplayPrefs } from '../../wlwallet/displayPrefs';
++import { ToggleRow } from '../../components/ui/ToggleRow';
+ import type { PhraseBackup } from '../../wlwallet/phraseVaultCrypto';
+ 
+ const makeStyles = (p: Palette) => ({
+@@ -269,6 +272,7 @@ export function SettingsScreen({
+   const info = useWalletInfo();
+   const phaseLabel = statusLabel(phase);
+   const { theme, palette, setTheme } = useTheme();
++  const { unit, setUnit, hidden, setHidden } = useDisplayPrefs();
+   const styles = useThemedStyles(makeStyles);
+   const [advanced, setAdvanced] = useState(false);
+   const [confirmDelete, setConfirmDelete] = useState(false);
+@@ -443,6 +447,31 @@ export function SettingsScreen({
+             ]}
+           />
+         </View>
++        {/* WLWallet: display-only amount preferences. Send, Receive and the
++          payment review always show exact sats. */}
++        <View style={styles.appearanceRow}>
++          <View style={styles.appearanceLabel}>
++            <Bitcoin size={16} color={palette.muted} />
++            <Text style={styles.appearanceText}>Balance unit</Text>
++          </View>
++          <Segmented
++            size="sm"
++            value={unit}
++            onChange={setUnit}
++            options={[
++              { value: 'sats', label: 'sats' },
++              { value: 'btc', label: 'BTC' },
++            ]}
++          />
++        </View>
++        <View style={{ marginTop: 12 }}>
++          <ToggleRow
++            title="Hide balances"
++            subtitle="Mask amounts on Home and Activity. Tap the balance to switch."
++            on={hidden}
++            onChange={setHidden}
++          />
++        </View>
+       </Band>
+ 
+       <Band>
+diff --git a/apps/rn-wallet-demo/src/wlwallet/RefreshHealthBadge.tsx b/apps/rn-wallet-demo/src/wlwallet/RefreshHealthBadge.tsx
+index 0c5310f..46a243b 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/RefreshHealthBadge.tsx
++++ b/apps/rn-wallet-demo/src/wlwallet/RefreshHealthBadge.tsx
+@@ -8,7 +8,7 @@ import {
+   useWalletList,
+   useWalletRefresh,
+ } from '@lightninglabs/wavelength-react';
+-import { formatSats } from '../lib/format';
++import { useDisplayPrefs } from './displayPrefs';
+ import { Palette, fonts } from '../theme/tokens';
+ import { useTheme } from '../theme/ThemeProvider';
+ import { useThemedStyles } from '../theme/useThemedStyles';
+@@ -57,9 +57,11 @@ function copy(
+   h: Health,
+   offline: boolean,
+   noUpdateFor: string | null,
++  fmt: (sat: number, suffix?: boolean) => string,
+ ): { title: string; body: string } {
+   const left = h.worstBlocksLeft ?? 0;
+-  const sats = `${formatSats(h.satsAffected)} sats`;
++  // WLWallet: masked with "Hide balances"; the warning itself always shows.
++  const sats = fmt(h.satsAffected, true);
+   switch (h.level) {
+     case 'green':
+       return {
+@@ -121,6 +123,7 @@ export function RefreshHealthBadge() {
+   const balance = useWalletBalance();
+   const { list, listData } = useWalletList();
+   const { refresh } = useWalletRefresh();
++  const { fmt } = useDisplayPrefs();
+   const [open, setOpen] = useState(false);
+   const [startedAt] = useState(() => Date.now());
+   const [lastOkAt, setLastOkAt] = useState<number | null>(null);
+@@ -190,7 +193,7 @@ export function RefreshHealthBadge() {
+     return null;
+   }
+   const t = tone(palette, health.level);
+-  const { title, body } = copy(health, offline, chainStale ? ago(now - heightSeenAt) : null);
++  const { title, body } = copy(health, offline, chainStale ? ago(now - heightSeenAt) : null, fmt);
+ 
+   return (
+     <Pressable
+@@ -208,7 +211,7 @@ export function RefreshHealthBadge() {
+       {open && vtxos
+         ? vtxos.map((v) => (
+             <View key={v.outpoint} style={styles.row}>
+-              <Text style={styles.rowText}>{formatSats(v.amountSat)} sats</Text>
++              <Text style={styles.rowText}>{fmt(v.amountSat, true)}</Text>
+               <Text style={styles.rowMuted}>
+                 {v.batchExpiry > 0 && height > 0
+                   ? `expires in ${aboutTime(v.batchExpiry - height)}`
+diff --git a/apps/rn-wallet-demo/src/wlwallet/ShareButton.tsx b/apps/rn-wallet-demo/src/wlwallet/ShareButton.tsx
+new file mode 100644
+index 0000000..32f054d
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/ShareButton.tsx
+@@ -0,0 +1,66 @@
++import { useRef, useState } from 'react';
++import { Pressable, Share, Text } from 'react-native';
++import { Share2 } from 'lucide-react-native';
++import { Palette, fonts } from '../theme/tokens';
++import { useTheme } from '../theme/ThemeProvider';
++import { useThemedStyles } from '../theme/useThemedStyles';
++
++// WLWallet: opens the Android share sheet for a value this wallet created
++// (an invoice or a boarding address). React Native core Share API: no new
++// dependency, no permission. The text is passed only to the app the user
++// picks in the sheet. Styled to sit next to CopyButton.
++
++const makeStyles = (p: Palette) => ({
++  button: {
++    alignItems: 'center' as const,
++    borderColor: p.border,
++    borderWidth: 1,
++    flexDirection: 'row' as const,
++    gap: 6,
++    paddingHorizontal: 8,
++    paddingVertical: 4,
++  },
++  text: {
++    color: p.muted,
++    fontFamily: fonts.sansMedium,
++    fontSize: 12,
++  },
++});
++
++export function ShareButton({ value, title }: { value: string; title: string }) {
++  const { palette } = useTheme();
++  const styles = useThemedStyles(makeStyles);
++  // One sheet at a time: a double tap must not stack two share sheets.
++  const open = useRef(false);
++  const [busy, setBusy] = useState(false);
++
++  const share = async () => {
++    if (open.current || !value) return;
++    open.current = true;
++    setBusy(true);
++    try {
++      // The raw value, no lightning:/bitcoin: prefix and no extra text, so a
++      // receiver can paste it straight into any wallet.
++      await Share.share({ message: value }, { dialogTitle: title });
++    } catch {
++      // Dismissed or no share target: nothing to report.
++    } finally {
++      open.current = false;
++      setBusy(false);
++    }
++  };
++
++  return (
++    <Pressable
++      onPress={() => void share()}
++      disabled={busy}
++      style={styles.button}
++      hitSlop={6}
++      accessibilityRole="button"
++      accessibilityLabel={title}
++    >
++      <Share2 size={13} color={palette.muted} />
++      <Text style={styles.text}>Share</Text>
++    </Pressable>
++  );
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/activityFilter.ts b/apps/rn-wallet-demo/src/wlwallet/activityFilter.ts
+new file mode 100644
+index 0000000..dc93502
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/activityFilter.ts
+@@ -0,0 +1,85 @@
++// WLWallet: pure search + filter for the Activity list (no React), so it can
++// be unit tested under node. Display only: it never changes an entry.
++
++export type ActivityFilter = 'all' | 'sent' | 'received' | 'pending' | 'failed';
++
++export const ACTIVITY_FILTERS: ReadonlyArray<{ value: ActivityFilter; label: string }> = [
++  { value: 'all', label: 'All' },
++  { value: 'sent', label: 'Sent' },
++  { value: 'received', label: 'Received' },
++  { value: 'pending', label: 'Pending' },
++  { value: 'failed', label: 'Failed' },
++];
++
++// The fields of an SDK Entry this module reads (structural, so tests do not
++// need the SDK).
++export type FilterableEntry = {
++  id: string;
++  kind: string;
++  status: string;
++  amountSat?: number;
++  counterparty?: string;
++  note?: string;
++  failureReason?: string;
++  request?: { onchainAddress?: string } | null;
++};
++
++// isOutgoing mirrors ActivityRow: the daemon uses one 'exit' kind for both a
++// cooperative on-chain send (carries an on-chain request) and a unilateral
++// exit (does not). Only the cooperative one counts as "sent".
++export function isOutgoing(e: FilterableEntry): boolean {
++  return e.kind === 'send' || (e.kind === 'exit' && Boolean(e.request?.onchainAddress));
++}
++
++export function isIncoming(e: FilterableEntry): boolean {
++  return e.kind === 'receive' || e.kind === 'deposit';
++}
++
++export function matchesFilter(e: FilterableEntry, filter: ActivityFilter): boolean {
++  switch (filter) {
++    case 'sent':
++      return isOutgoing(e);
++    case 'received':
++      return isIncoming(e);
++    case 'pending':
++      return e.status === 'pending';
++    case 'failed':
++      return e.status === 'failed';
++    default:
++      return true;
++  }
++}
++
++// matchesQuery is a case-insensitive substring match over the user's label,
++// the stored note, the counterparty and the failure reason. A query made of
++// digits (thousands separators allowed) also matches the amount, so "2,500"
++// and "2500" both find a 2,500 sat payment.
++export function matchesQuery(
++  e: FilterableEntry,
++  label: string | undefined,
++  query: string,
++): boolean {
++  const q = query.trim().toLowerCase();
++  if (!q) return true;
++  const haystack = [label, e.note, e.counterparty, e.failureReason]
++    .filter((s): s is string => typeof s === 'string' && s.length > 0)
++    .join('\n')
++    .toLowerCase();
++  if (haystack.includes(q)) return true;
++  const digits = q.replace(/[,\s_]/g, '');
++  if (/^\d+$/.test(digits)) {
++    return String(Math.abs(Math.round(e.amountSat ?? 0))).includes(digits);
++  }
++  return false;
++}
++
++export function filterActivity<T extends FilterableEntry>(
++  entries: readonly T[],
++  labels: Record<string, string>,
++  filter: ActivityFilter,
++  query: string,
++): T[] {
++  return entries.filter(
++    (e) => matchesFilter(e, filter) && matchesQuery(e, labels[e.id], query),
++  );
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/displayPrefs.tsx b/apps/rn-wallet-demo/src/wlwallet/displayPrefs.tsx
+new file mode 100644
+index 0000000..cc6f03a
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/displayPrefs.tsx
+@@ -0,0 +1,118 @@
++// WLWallet: display preferences (amount unit, hide balances) and the
++// per-wallet "last receive amount". AsyncStorage, which Android backup does
++// not copy (allowBackup is off). Display only: nothing here feeds an amount
++// that is sent, requested or quoted.
++import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
++import type { ReactNode } from 'react';
++import AsyncStorage from '@react-native-async-storage/async-storage';
++import {
++  AmountUnit,
++  DEFAULT_PREFS,
++  DISPLAY_PREFS_KEY,
++  DisplayPrefs,
++  formatAmount,
++  isSatAmount,
++  lastReceiveKey,
++  parseLastReceive,
++  parsePrefs,
++  unitLabel,
++} from './displayPrefsCore';
++
++type DisplayPrefsValue = DisplayPrefs & {
++  setUnit: (unit: AmountUnit) => void;
++  setHidden: (hidden: boolean) => void;
++  // fmt renders a balance-style amount in the chosen unit, masked when
++  // balances are hidden. suffix adds " sats" / " BTC".
++  fmt: (sat: number, suffix?: boolean) => string;
++  unitText: string;
++};
++
++function makeValue(
++  prefs: DisplayPrefs,
++  setUnit: (u: AmountUnit) => void,
++  setHidden: (h: boolean) => void,
++): DisplayPrefsValue {
++  return {
++    ...prefs,
++    setUnit,
++    setHidden,
++    fmt: (sat, suffix = false) =>
++      formatAmount(sat, prefs.unit, { hidden: prefs.hidden, suffix }),
++    unitText: unitLabel(prefs.unit),
++  };
++}
++
++// Outside the provider (tests, a stray mount) behave like upstream: sats,
++// visible.
++const DisplayPrefsContext = createContext<DisplayPrefsValue>(
++  makeValue(DEFAULT_PREFS, () => undefined, () => undefined),
++);
++
++export function DisplayPrefsProvider({ children }: { children: ReactNode }) {
++  const [prefs, setPrefs] = useState<DisplayPrefs | null>(null);
++  // Latest prefs for update(), so the storage write stays out of the state
++  // updater (updaters must be pure).
++  const current = useRef<DisplayPrefs>(DEFAULT_PREFS);
++  current.current = prefs ?? DEFAULT_PREFS;
++
++  useEffect(() => {
++    let live = true;
++    AsyncStorage.getItem(DISPLAY_PREFS_KEY).then(
++      (raw) => {
++        if (live) setPrefs(parsePrefs(raw));
++      },
++      () => {
++        if (live) setPrefs({ ...DEFAULT_PREFS });
++      },
++    );
++    return () => {
++      live = false;
++    };
++  }, []);
++
++  const update = useCallback((patch: Partial<DisplayPrefs>) => {
++    const next = { ...current.current, ...patch };
++    current.current = next;
++    setPrefs(next);
++    // Best effort: a failed write only means the choice is not remembered
++    // next launch; it never affects funds.
++    AsyncStorage.setItem(DISPLAY_PREFS_KEY, JSON.stringify(next)).catch(() => undefined);
++  }, []);
++
++  const setUnit = useCallback((unit: AmountUnit) => update({ unit }), [update]);
++  const setHidden = useCallback((hidden: boolean) => update({ hidden }), [update]);
++
++  const value = useMemo(
++    () => makeValue(prefs ?? DEFAULT_PREFS, setUnit, setHidden),
++    [prefs, setUnit, setHidden],
++  );
++
++  // Hold the first frame until the stored choice is read, like the theme, so
++  // a hidden balance never flashes visible on launch.
++  if (prefs === null) return null;
++
++  return <DisplayPrefsContext.Provider value={value}>{children}</DisplayPrefsContext.Provider>;
++}
++
++export function useDisplayPrefs(): DisplayPrefsValue {
++  return useContext(DisplayPrefsContext);
++}
++
++export async function loadLastReceive(walletId: string): Promise<number | null> {
++  try {
++    return parseLastReceive(await AsyncStorage.getItem(lastReceiveKey(walletId)));
++  } catch {
++    return null;
++  }
++}
++
++export async function saveLastReceive(walletId: string, sat: number): Promise<void> {
++  if (!isSatAmount(sat)) return;
++  await AsyncStorage.setItem(lastReceiveKey(walletId), String(sat)).catch(() => undefined);
++}
++
++// deleteLastReceive is called on every wallet delete/wipe path, next to
++// deleteLabels, so nothing per-wallet outlives its wallet.
++export async function deleteLastReceive(walletId: string): Promise<void> {
++  await AsyncStorage.removeItem(lastReceiveKey(walletId)).catch(() => undefined);
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/displayPrefsCore.ts b/apps/rn-wallet-demo/src/wlwallet/displayPrefsCore.ts
+new file mode 100644
+index 0000000..a397027
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/displayPrefsCore.ts
+@@ -0,0 +1,107 @@
++// WLWallet: pure helpers for display preferences (no React, no storage), so
++// they can be unit tested under node.
++//
++// Preferences are display only. They never change an amount that is sent,
++// requested or quoted: Send, Receive, the payment Review and the exit flow
++// always show exact sats and are never masked (owner decision 2026-11-24,
++// docs/decisions/2026-11-24-qol-polish.md).
++import { formatBtc, formatSats } from '../lib/format';
++
++export type AmountUnit = 'sats' | 'btc';
++
++// App-wide, like the theme: they survive a wallet wipe (UI preferences, not
++// wallet data).
++export type DisplayPrefs = {
++  unit: AmountUnit;
++  hidden: boolean;
++};
++
++export const DISPLAY_PREFS_KEY = 'wlwallet.display.v1';
++
++export const DEFAULT_PREFS: DisplayPrefs = {
++  unit: 'sats',
++  hidden: false,
++};
++
++// The last Lightning invoice amount is per wallet (it is wallet history, if
++// only a little), deleted with the wallet like labels.
++export function lastReceiveKey(walletId: string): string {
++  return `wlwallet.lastReceive.${walletId}`;
++}
++
++export function parseLastReceive(raw: string | null): number | null {
++  if (!raw || !/^\d+$/.test(raw)) return null;
++  const n = Number(raw);
++  return isSatAmount(n) ? n : null;
++}
++
++// Receive presets, in sats. Fill-ins only: the user still taps Create.
++export const RECEIVE_PRESETS: readonly number[] = [1_000, 5_000, 10_000];
++
++// Upper bound for a remembered receive amount: 21M BTC in sats. Anything
++// above is corrupt storage, not a real amount.
++export const MAX_SAT = 2_100_000_000_000_000;
++
++export const MASK = '•••••';
++
++// isSatAmount accepts a positive whole number of sats within MAX_SAT.
++export function isSatAmount(value: unknown): value is number {
++  return (
++    typeof value === 'number' &&
++    Number.isSafeInteger(value) &&
++    value > 0 &&
++    value <= MAX_SAT
++  );
++}
++
++// parsePrefs reads stored preferences defensively: bad JSON or bad fields
++// fall back to the defaults field by field, never throw.
++export function parsePrefs(raw: string | null): DisplayPrefs {
++  if (!raw) return { ...DEFAULT_PREFS };
++  let value: unknown;
++  try {
++    value = JSON.parse(raw);
++  } catch {
++    return { ...DEFAULT_PREFS };
++  }
++  if (!value || typeof value !== 'object' || Array.isArray(value)) {
++    return { ...DEFAULT_PREFS };
++  }
++  const v = value as Record<string, unknown>;
++  return {
++    unit: v.unit === 'btc' ? 'btc' : 'sats',
++    hidden: v.hidden === true,
++  };
++}
++
++export function unitLabel(unit: AmountUnit): string {
++  return unit === 'btc' ? 'BTC' : 'sats';
++}
++
++// formatAmount renders a non-negative sat value in the chosen unit. Callers
++// add any +/- sign themselves. hidden replaces the digits with MASK; the
++// unit suffix (when asked for) stays, so the layout does not jump.
++export function formatAmount(
++  sat: number,
++  unit: AmountUnit,
++  opts: { hidden?: boolean; suffix?: boolean } = {},
++): string {
++  const digits = opts.hidden
++    ? MASK
++    : unit === 'btc'
++      ? formatBtc(Math.abs(sat))
++      : formatSats(Math.abs(sat));
++  return opts.suffix ? `${digits} ${unitLabel(unit)}` : digits;
++}
++
++// parseSatInput reads the Receive amount field. '' and '0' mean "no amount"
++// (0, the upstream behaviour); anything that is not a whole, non-negative
++// number of sats within MAX_SAT is null (invalid, Create stays disabled).
++export function parseSatInput(text: string): number | null {
++  const t = text.trim();
++  if (t === '') return 0;
++  if (!/^\d+$/.test(t)) return null;
++  const n = Number(t);
++  if (!Number.isSafeInteger(n) || n > MAX_SAT) return null;
++  return n;
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/invoiceExpiry.ts b/apps/rn-wallet-demo/src/wlwallet/invoiceExpiry.ts
+new file mode 100644
+index 0000000..d40a00d
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/invoiceExpiry.ts
+@@ -0,0 +1,53 @@
++// WLWallet: expiry countdown for an invoice this wallet created (Receive
++// screen, pending-receive dialog). Pure, no dependencies beyond the existing
++// BOLT-11 pre-check, which already reads the timestamp and the x (expiry) tag.
++import { checkInvoice } from './invoiceCheck';
++
++// Under this many seconds the invoice is "expiring": a payer who scans it now
++// may not finish before it dies.
++export const EXPIRING_SOON_S = 60;
++
++export type ExpiryState =
++  | { state: 'unknown' }
++  | { state: 'live' | 'soon'; secondsLeft: number }
++  | { state: 'expired' };
++
++const HRP_NETWORK: ReadonlyArray<[RegExp, string]> = [
++  // Longest prefix first: lnbcrt before lnbc, lntbs before lntb.
++  [/^lnbcrt/, 'regtest'],
++  [/^lnbc/, 'mainnet'],
++  [/^lntbs/, 'signet'],
++  [/^lntb/, 'testnet'],
++];
++
++// invoiceExpiresAt returns the unix expiry of an invoice this wallet created,
++// or null when it cannot be read (then no countdown is shown, the upstream
++// behaviour). It reads the invoice's own network, because this is our own
++// invoice, not one we are about to pay: the network-match rule belongs to
++// Send. An already-expired invoice still returns its (past) expiry, so the
++// caller can say "expired" instead of hiding the countdown.
++export function invoiceExpiresAt(invoice: string): number | null {
++  const s = invoice.trim().toLowerCase().replace(/^lightning:/, '');
++  const net = HRP_NETWORK.find(([re]) => re.test(s))?.[1];
++  if (!net) return null;
++  // Checked at time 0 so an expired invoice still decodes; only the decoded
++  // expiry is used.
++  const r = checkInvoice(s, net, null, 0);
++  return r.ok ? r.expiresAtUnix : null;
++}
++
++export function expiryState(expiresAtUnix: number | null, nowUnix: number): ExpiryState {
++  if (expiresAtUnix === null) return { state: 'unknown' };
++  const secondsLeft = expiresAtUnix - nowUnix;
++  if (secondsLeft <= 0) return { state: 'expired' };
++  return { state: secondsLeft < EXPIRING_SOON_S ? 'soon' : 'live', secondsLeft };
++}
++
++// formatRemaining renders seconds as m:ss, or h:mm:ss from one hour up.
++export function formatRemaining(seconds: number): string {
++  const s = Math.max(0, Math.floor(seconds));
++  const h = Math.floor(s / 3600);
++  const m = Math.floor((s % 3600) / 60);
++  const ss = String(s % 60).padStart(2, '0');
++  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/pasteCore.ts b/apps/rn-wallet-demo/src/wlwallet/pasteCore.ts
+new file mode 100644
+index 0000000..6ffa0cb
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/pasteCore.ts
+@@ -0,0 +1,22 @@
++// WLWallet: what the Send screen's Paste button does with clipboard text.
++// Pure, so it can be unit tested. The clipboard is read only when the user
++// taps Paste (never on focus or on a timer), and the text is treated exactly
++// like a scanned QR: it only fills the field, nothing is paid.
++import { ScanResult, parseScan } from './scanParse';
++
++// Longest text accepted from the clipboard. A BOLT-11 invoice with a long
++// description and route hints is well under 2,000 chars; anything far longer
++// is not a payment request and is refused rather than dumped into the field.
++export const PASTE_MAX = 4096;
++
++export type PasteResult =
++  | { kind: 'empty' }
++  | { kind: 'tooLong' }
++  | ScanResult;
++
++export function parsePaste(raw: string | null | undefined): PasteResult {
++  const text = String(raw ?? '').trim();
++  if (!text) return { kind: 'empty' };
++  if (text.length > PASTE_MAX) return { kind: 'tooLong' };
++  return parseScan(text);
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/qolPolish.test.mjs b/apps/rn-wallet-demo/src/wlwallet/qolPolish.test.mjs
+new file mode 100644
+index 0000000..8e57df3
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/qolPolish.test.mjs
+@@ -0,0 +1,175 @@
++// Run from apps/rn-wallet-demo:
++//   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/qolPolish.test.mjs
++// Covers the 0.0.3-beta QoL helpers: display prefs, receive amount input,
++// invoice expiry, paste parsing, activity search/filter.
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  DEFAULT_PREFS,
++  MASK,
++  MAX_SAT,
++  RECEIVE_PRESETS,
++  formatAmount,
++  isSatAmount,
++  lastReceiveKey,
++  parseLastReceive,
++  parsePrefs,
++  parseSatInput,
++} from './displayPrefsCore.ts';
++import {
++  EXPIRING_SOON_S,
++  expiryState,
++  formatRemaining,
++  invoiceExpiresAt,
++} from './invoiceExpiry.ts';
++import { PASTE_MAX, parsePaste } from './pasteCore.ts';
++import { filterActivity, isOutgoing, matchesQuery } from './activityFilter.ts';
++
++// BOLT-11 spec vectors (lightning/bolts 11-payment-encoding.md), as in
++// invoiceCheck.test.mjs.
++const T0 = 1496314658;
++const COFFEE = // mainnet, expiry tag x = 60 s
++  'lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85fkpmdla2087ne0xh8nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh';
++const DONATION = // mainnet, no x tag (default 3600 s)
++  'lnbc1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5kgetjypeh2ursdae8g6twvus8g6rfwvs8qun0dfjkxaq9qrsgq357wnc5r2ueh7ck6q93dj32dlqnls087fxdwk8qakdyafkq3yap9us6v52vjjsrvywa6rt52cm9r9zqt8r2t7mlcwspyetp5h2tztugp9lfyql';
++const TESTNET = // lntb
++  'lntb20m1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygshp58yjmdan79s6qqdhdzgynm4zwqd5d7xmw5fk98klysy043l2ahrqspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqfpp3x9et2e20v6pu37c5d9vax37wxq72un989qrsgqdj545axuxtnfemtpwkc45hx9d2ft7x04mt8q7y6t0k2dge9e7h8kpy9p34ytyslj3yu569aalz2xdk8xkd7ltxqld94u8h2esmsmacgpghe9k8';
++
++// ---- display prefs ---------------------------------------------------------
++
++test('parsePrefs: missing, corrupt or wrong-typed storage falls back to defaults', () => {
++  assert.deepEqual(parsePrefs(null), DEFAULT_PREFS);
++  assert.deepEqual(parsePrefs('not json'), DEFAULT_PREFS);
++  assert.deepEqual(parsePrefs('[1,2]'), DEFAULT_PREFS);
++  assert.deepEqual(parsePrefs('null'), DEFAULT_PREFS);
++  assert.deepEqual(parsePrefs('{"unit":"eur","hidden":"yes"}'), DEFAULT_PREFS);
++  assert.deepEqual(parsePrefs('{"unit":"btc","hidden":true}'), { unit: 'btc', hidden: true });
++  // A default object is a fresh copy, so callers cannot mutate the constant.
++  assert.notEqual(parsePrefs(null), DEFAULT_PREFS);
++});
++
++test('formatAmount: sats, BTC, masking keeps the unit', () => {
++  assert.equal(formatAmount(2500, 'sats'), '2,500');
++  assert.equal(formatAmount(2500, 'sats', { suffix: true }), '2,500 sats');
++  assert.equal(formatAmount(2500, 'btc'), '0.00002500');
++  assert.equal(formatAmount(100_000_000, 'btc', { suffix: true }), '1.00000000 BTC');
++  assert.equal(formatAmount(-2500, 'sats'), '2,500', 'callers add the sign');
++  assert.equal(formatAmount(2500, 'sats', { hidden: true }), MASK);
++  assert.equal(formatAmount(2500, 'btc', { hidden: true, suffix: true }), `${MASK} BTC`);
++  // The mask never leaks the digit count.
++  assert.equal(formatAmount(1, 'sats', { hidden: true }), formatAmount(9_999_999, 'sats', { hidden: true }));
++});
++
++test('parseSatInput: whole sats only, empty means no amount', () => {
++  assert.equal(parseSatInput(''), 0);
++  assert.equal(parseSatInput('  '), 0);
++  assert.equal(parseSatInput('0'), 0);
++  assert.equal(parseSatInput(' 5000 '), 5000);
++  for (const bad of ['1.5', '-1', '1e3', '1,000', 'abc', '0x10', String(MAX_SAT + 1), '99999999999999999999']) {
++    assert.equal(parseSatInput(bad), null, bad);
++  }
++  assert.equal(parseSatInput(String(MAX_SAT)), MAX_SAT);
++});
++
++test('last receive amount: per wallet, validated on read', () => {
++  assert.equal(lastReceiveKey('w1'), 'wlwallet.lastReceive.w1');
++  assert.notEqual(lastReceiveKey('a'), lastReceiveKey('b'));
++  assert.equal(parseLastReceive('5000'), 5000);
++  for (const bad of [null, '', '0', '-5', '1.5', 'x', String(MAX_SAT + 1)]) {
++    assert.equal(parseLastReceive(bad), null, String(bad));
++  }
++  assert.ok(RECEIVE_PRESETS.every(isSatAmount));
++});
++
++// ---- invoice expiry --------------------------------------------------------
++
++test('invoiceExpiresAt reads the x tag and the 3600 s default, any network', () => {
++  assert.equal(invoiceExpiresAt(COFFEE), T0 + 60);
++  assert.equal(invoiceExpiresAt(DONATION), T0 + 3600);
++  assert.equal(invoiceExpiresAt('lightning:' + COFFEE), T0 + 60);
++  assert.equal(invoiceExpiresAt(COFFEE.toUpperCase()), T0 + 60);
++  // Our own invoice: the network is the invoice's, not a wallet match.
++  assert.equal(typeof invoiceExpiresAt(TESTNET), 'number');
++});
++
++test('invoiceExpiresAt: unreadable input gives null (no countdown shown)', () => {
++  assert.equal(invoiceExpiresAt(''), null);
++  assert.equal(invoiceExpiresAt('tb1qxyz'), null);
++  assert.equal(invoiceExpiresAt(COFFEE.slice(0, -1) + 'q'), null, 'bad checksum');
++});
++
++test('expiryState: live, soon, expired boundaries', () => {
++  const exp = T0 + 3600;
++  assert.deepEqual(expiryState(null, T0), { state: 'unknown' });
++  assert.deepEqual(expiryState(exp, T0), { state: 'live', secondsLeft: 3600 });
++  assert.deepEqual(expiryState(exp, exp - EXPIRING_SOON_S), { state: 'live', secondsLeft: EXPIRING_SOON_S });
++  assert.deepEqual(expiryState(exp, exp - EXPIRING_SOON_S + 1), { state: 'soon', secondsLeft: EXPIRING_SOON_S - 1 });
++  assert.deepEqual(expiryState(exp, exp - 1), { state: 'soon', secondsLeft: 1 });
++  assert.deepEqual(expiryState(exp, exp), { state: 'expired' });
++  assert.deepEqual(expiryState(exp, exp + 999), { state: 'expired' });
++});
++
++test('formatRemaining', () => {
++  assert.equal(formatRemaining(0), '0:00');
++  assert.equal(formatRemaining(-5), '0:00');
++  assert.equal(formatRemaining(59), '0:59');
++  assert.equal(formatRemaining(3599), '59:59');
++  assert.equal(formatRemaining(3600), '1:00:00');
++  assert.equal(formatRemaining(86_399), '23:59:59');
++});
++
++// ---- paste -----------------------------------------------------------------
++
++test('parsePaste: empty and oversized text are refused, the rest is parseScan', () => {
++  assert.deepEqual(parsePaste(null), { kind: 'empty' });
++  assert.deepEqual(parsePaste('   \n'), { kind: 'empty' });
++  assert.deepEqual(parsePaste('x'.repeat(PASTE_MAX + 1)), { kind: 'tooLong' });
++  assert.deepEqual(parsePaste(`  lightning:${COFFEE}\n`), { kind: 'invoice', text: COFFEE });
++  assert.equal(parsePaste('alice@example.com').kind, 'unsupported');
++  assert.deepEqual(parsePaste('bitcoin:tb1qabc?amount=0.001'), {
++    kind: 'address',
++    text: 'tb1qabc',
++    uriAmountBtc: '0.001',
++  });
++});
++
++// ---- activity search / filter ---------------------------------------------
++
++const E = [
++  { id: 's1', kind: 'send', status: 'complete', amountSat: -2500, note: 'rent', counterparty: '02abcdef' },
++  { id: 'r1', kind: 'receive', status: 'complete', amountSat: 2500, note: 'First receive', counterparty: '' },
++  { id: 'r2', kind: 'receive', status: 'failed', amountSat: 1000, note: '', failureReason: 'invoice expired' },
++  { id: 'd1', kind: 'deposit', status: 'pending', amountSat: 50000, counterparty: 'boarding' },
++  { id: 'x1', kind: 'exit', status: 'complete', amountSat: -900, request: { onchainAddress: 'tb1qdest' } },
++  { id: 'x2', kind: 'exit', status: 'pending', amountSat: -800, request: null },
++];
++const ids = (list) => list.map((e) => e.id);
++
++test('filters: sent counts cooperative exits, not unilateral ones', () => {
++  assert.equal(isOutgoing(E[4]), true);
++  assert.equal(isOutgoing(E[5]), false);
++  assert.deepEqual(ids(filterActivity(E, {}, 'all', '')), ids(E));
++  assert.deepEqual(ids(filterActivity(E, {}, 'sent', '')), ['s1', 'x1']);
++  assert.deepEqual(ids(filterActivity(E, {}, 'received', '')), ['r1', 'r2', 'd1']);
++  assert.deepEqual(ids(filterActivity(E, {}, 'pending', '')), ['d1', 'x2']);
++  assert.deepEqual(ids(filterActivity(E, {}, 'failed', '')), ['r2']);
++});
++
++test('search: label, note, counterparty, failure reason, amount; case-insensitive', () => {
++  const labels = { r1: 'Coffee with Nate' };
++  assert.deepEqual(ids(filterActivity(E, labels, 'all', 'coffee')), ['r1']);
++  assert.deepEqual(ids(filterActivity(E, labels, 'all', 'RENT')), ['s1']);
++  assert.deepEqual(ids(filterActivity(E, labels, 'all', 'abcdef')), ['s1']);
++  assert.deepEqual(ids(filterActivity(E, labels, 'all', 'expired')), ['r2']);
++  assert.deepEqual(ids(filterActivity(E, labels, 'all', '2,500')), ['s1', 'r1']);
++  assert.deepEqual(ids(filterActivity(E, labels, 'all', '2500')), ['s1', 'r1']);
++  assert.deepEqual(ids(filterActivity(E, labels, 'received', '2500')), ['r1']);
++  assert.deepEqual(ids(filterActivity(E, labels, 'all', 'zzz')), []);
++  assert.equal(matchesQuery(E[0], undefined, '   '), true, 'blank query matches all');
++});
++
++test('filterActivity never mutates or reorders its input', () => {
++  const copy = JSON.stringify(E);
++  filterActivity(E, {}, 'sent', 'rent');
++  assert.equal(JSON.stringify(E), copy);
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/useInvoiceExpiry.ts b/apps/rn-wallet-demo/src/wlwallet/useInvoiceExpiry.ts
+new file mode 100644
+index 0000000..842382e
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/useInvoiceExpiry.ts
+@@ -0,0 +1,25 @@
++// WLWallet: live expiry state of an invoice this wallet created. Ticks once a
++// second only while `active` and the expiry is readable; inactive callers
++// (a closed dialog in every pending Activity row) cost one memoized decode.
++import { useEffect, useMemo, useState } from 'react';
++import { ExpiryState, expiryState, invoiceExpiresAt } from './invoiceExpiry';
++
++const nowUnix = () => Math.floor(Date.now() / 1000);
++
++export function useInvoiceExpiry(invoice: string, active: boolean): ExpiryState {
++  const expiresAt = useMemo(() => (invoice ? invoiceExpiresAt(invoice) : null), [invoice]);
++  const [now, setNow] = useState(nowUnix);
++
++  useEffect(() => {
++    if (!active || expiresAt === null) return;
++    const tick = () => setNow(nowUnix());
++    tick();
++    const id = setInterval(tick, 1000);
++    return () => clearInterval(id);
++  }, [active, expiresAt]);
++
++  if (!active) return { state: 'unknown' };
++  // `now` can be stale on the first active render (the hook may have been
++  // mounted long before); never show more time than is really left.
++  return expiryState(expiresAt, Math.max(now, nowUnix()));
++}

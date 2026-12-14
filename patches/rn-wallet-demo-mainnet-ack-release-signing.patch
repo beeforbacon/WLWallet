@@ -1,0 +1,230 @@
+diff --git a/apps/rn-wallet-demo/app.json b/apps/rn-wallet-demo/app.json
+index 7200429..264a57d 100644
+--- a/apps/rn-wallet-demo/app.json
++++ b/apps/rn-wallet-demo/app.json
+@@ -26,6 +26,7 @@
+     },
+     "plugins": [
+       "./plugins/withAssetStatements",
++      "./plugins/withUnsignedRelease",
+       "expo-font",
+       [
+         "expo-camera",
+diff --git a/apps/rn-wallet-demo/plugins/withUnsignedRelease.js b/apps/rn-wallet-demo/plugins/withUnsignedRelease.js
+new file mode 100644
+index 0000000..a7cb2d9
+--- /dev/null
++++ b/apps/rn-wallet-demo/plugins/withUnsignedRelease.js
+@@ -0,0 +1,23 @@
++// WLWallet: release builds must never be signed with the public debug key
++// (upstream's template does that). This makes `assembleRelease` produce an
++// UNSIGNED APK; the owner signs it afterwards with their own release key via
++// WLWallet's scripts/release/sign-apk.sh, which prompts for the keystore
++// password in the owner's terminal. The password and key never enter Gradle,
++// this repo, CI or any agent session.
++const { withAppBuildGradle } = require('expo/config-plugins');
++
++const NEEDLE = /(release \{[\s\S]*?)signingConfig signingConfigs\.debug/;
++
++module.exports = function withUnsignedRelease(config) {
++  return withAppBuildGradle(config, (cfg) => {
++    const src = cfg.modResults.contents;
++    if (!NEEDLE.test(src)) {
++      throw new Error('withUnsignedRelease: release signingConfig line not found; template changed');
++    }
++    cfg.modResults.contents = src.replace(
++      NEEDLE,
++      '$1signingConfig null // WLWallet: unsigned; sign with scripts/release/sign-apk.sh',
++    );
++    return cfg;
++  });
++};
+diff --git a/apps/rn-wallet-demo/src/screens/onboarding/WalletSetupScreen.tsx b/apps/rn-wallet-demo/src/screens/onboarding/WalletSetupScreen.tsx
+index 2032626..7b63c26 100644
+--- a/apps/rn-wallet-demo/src/screens/onboarding/WalletSetupScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/onboarding/WalletSetupScreen.tsx
+@@ -18,6 +18,7 @@ import {
+ import { Palette, fonts } from '../../theme/tokens';
+ import { pickerNetworks } from '../../wlwallet/networkPolicy';
+ import { CHANNEL } from '../../wlwallet/channel';
++import { MainnetRiskNotice, useMainnetAck } from '../../wlwallet/MainnetRiskNotice';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ 
+@@ -131,8 +132,14 @@ export function WalletSetupScreen({
+   }
+ 
+   const trimmedName = name.trim();
++  // WLWallet: one-time mainnet risk acknowledgement.
++  const ack = useMainnetAck(network);
+ 
+   function handleSubmit() {
++    if (!ack.ok) {
++      return;
++    }
++    void ack.persist();
+     onSubmit({
+       name: trimmedName,
+       network,
+@@ -216,12 +223,15 @@ export function WalletSetupScreen({
+         </View>
+       ) : null}
+ 
++      {ack.show ? (
++        <MainnetRiskNotice ticked={ack.tickedNow} onTick={ack.setTickedNow} />
++      ) : null}
+       <PrimaryButton
+         icon={ArrowRight}
+         iconRight
+         onPress={handleSubmit}
+         busy={busy}
+-        disabled={busy || trimmedName.length === 0}
++        disabled={busy || trimmedName.length === 0 || !ack.ok}
+       >
+         Continue
+       </PrimaryButton>
+diff --git a/apps/rn-wallet-demo/src/wlwallet/MainnetRiskNotice.tsx b/apps/rn-wallet-demo/src/wlwallet/MainnetRiskNotice.tsx
+new file mode 100644
+index 0000000..9569b1f
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/MainnetRiskNotice.tsx
+@@ -0,0 +1,81 @@
++// WLWallet add-on: one-time "real bitcoin, beta software" acknowledgement
++// shown on wallet create/restore when Mainnet is selected and the user has not
++// acknowledged it on this device before. Logic: networkPolicy.ts.
++import { useEffect, useState } from 'react';
++import { Text, View } from 'react-native';
++import AsyncStorage from '@react-native-async-storage/async-storage';
++import { Palette, fonts } from '../theme/tokens';
++import { useThemedStyles } from '../theme/useThemedStyles';
++import { ToggleRow } from '../components/ui/ToggleRow';
++import { MAINNET_ACK_KEY, canContinueSetup, needsMainnetAck } from './networkPolicy';
++
++const makeStyles = (p: Palette) => ({
++  card: {
++    backgroundColor: p.warnSoft,
++    borderColor: p.warn,
++    borderWidth: 1,
++    gap: 8,
++    marginBottom: 16,
++    padding: 14,
++  },
++  title: { color: p.warn, fontFamily: fonts.sansSemiBold, fontSize: 14 },
++  body: { color: p.text, fontFamily: fonts.sans, fontSize: 12, lineHeight: 17 },
++});
++
++// useMainnetAck returns the gate state for a setup screen. `ok` is false while
++// a required acknowledgement is missing; `persist` stores it (call on submit).
++export function useMainnetAck(network: string) {
++  const [storedAck, setStoredAck] = useState<boolean | null>(null);
++  const [tickedNow, setTickedNow] = useState(false);
++
++  useEffect(() => {
++    let live = true;
++    AsyncStorage.getItem(MAINNET_ACK_KEY)
++      .then((v) => live && setStoredAck(v === '1'))
++      .catch(() => live && setStoredAck(false));
++    return () => {
++      live = false;
++    };
++  }, []);
++
++  return {
++    show: needsMainnetAck(network, storedAck),
++    ok: canContinueSetup({ network, storedAck, tickedNow }),
++    tickedNow,
++    setTickedNow,
++    persist: async () => {
++      if (network === 'mainnet' && tickedNow && storedAck !== true) {
++        await AsyncStorage.setItem(MAINNET_ACK_KEY, '1').catch(() => undefined);
++        setStoredAck(true);
++      }
++    },
++  };
++}
++
++export function MainnetRiskNotice({
++  ticked,
++  onTick,
++}: {
++  ticked: boolean;
++  onTick: (next: boolean) => void;
++}) {
++  const styles = useThemedStyles(makeStyles);
++  return (
++    <View style={styles.card} accessibilityRole="alert">
++      <Text style={styles.title}>Mainnet uses real bitcoin</Text>
++      <Text style={styles.body}>
++        WLWallet is unaudited beta software. Bugs or a Lightning Labs service
++        outage could delay or lose funds. Only use amounts you can afford to
++        lose. Your recovery phrase is the only backup: write it down offline
++        and never share it. Nobody, including the WLWallet developers, can
++        recover it for you.
++      </Text>
++      <ToggleRow
++        title="I understand"
++        subtitle="This is real money and beta software"
++        on={ticked}
++        onChange={onTick}
++      />
++    </View>
++  );
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/networkPolicy.test.mjs b/apps/rn-wallet-demo/src/wlwallet/networkPolicy.test.mjs
+index 0aabfe3..0cbd63b 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/networkPolicy.test.mjs
++++ b/apps/rn-wallet-demo/src/wlwallet/networkPolicy.test.mjs
+@@ -2,7 +2,7 @@
+ //   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/networkPolicy.test.mjs
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { parseChannel, pickerNetworks, defaultNetwork, isTestCoins, bannerText } from './networkPolicy.ts';
++import { parseChannel, pickerNetworks, defaultNetwork, isTestCoins, bannerText, needsMainnetAck, canContinueSetup } from './networkPolicy.ts';
+ 
+ test('channel: only the exact string "test" selects the test channel', () => {
+   assert.equal(parseChannel('test'), 'test');
+@@ -47,3 +47,14 @@ test('banner: none for mainnet in release; warns for signet; marks test builds',
+   assert.equal(bannerText('wallets', true), 'TEST BUILD');
+   assert.equal(bannerText(undefined, false), null);
+ });
++
++test('mainnet risk ack: required for mainnet until stored; never for signet', () => {
++  assert.equal(needsMainnetAck('mainnet', null), true);   // storage not read: fail closed
++  assert.equal(needsMainnetAck('mainnet', false), true);
++  assert.equal(needsMainnetAck('mainnet', true), false);
++  assert.equal(needsMainnetAck('signet', null), false);
++  assert.equal(canContinueSetup({ network: 'mainnet', storedAck: false, tickedNow: false }), false);
++  assert.equal(canContinueSetup({ network: 'mainnet', storedAck: false, tickedNow: true }), true);
++  assert.equal(canContinueSetup({ network: 'mainnet', storedAck: true, tickedNow: false }), true);
++  assert.equal(canContinueSetup({ network: 'signet', storedAck: false, tickedNow: false }), true);
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/networkPolicy.ts b/apps/rn-wallet-demo/src/wlwallet/networkPolicy.ts
+index a4cfee2..aff2d7e 100644
+--- a/apps/rn-wallet-demo/src/wlwallet/networkPolicy.ts
++++ b/apps/rn-wallet-demo/src/wlwallet/networkPolicy.ts
+@@ -60,3 +60,25 @@ export function bannerText(
+   }
+   return parts.length ? parts.join(' · ') : null;
+ }
++
++// Mainnet risk acknowledgement (owner request 2026-11-18): before the first
++// mainnet wallet on this device, the user must tick an "I understand" box.
++// Shown again only if the stored acknowledgement is missing (e.g. app data
++// cleared). Bump the version suffix if the warning text materially changes.
++export const MAINNET_ACK_KEY = 'wlwallet.mainnetRiskAck.v1';
++
++export function needsMainnetAck(
++  network: string,
++  storedAck: boolean | null,
++): boolean {
++  // null = storage not read yet: treat as not acknowledged (fail closed).
++  return network === 'mainnet' && storedAck !== true;
++}
++
++export function canContinueSetup(args: {
++  network: string;
++  storedAck: boolean | null;
++  tickedNow: boolean;
++}): boolean {
++  return !needsMainnetAck(args.network, args.storedAck) || args.tickedNow;
++}

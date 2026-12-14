@@ -1,0 +1,655 @@
+diff --git a/apps/rn-wallet-demo/package.json b/apps/rn-wallet-demo/package.json
+index 333e463..76e0b29 100644
+--- a/apps/rn-wallet-demo/package.json
++++ b/apps/rn-wallet-demo/package.json
+@@ -12,6 +12,7 @@
+     "expo-clipboard": "~57.0.2",
+     "expo-file-system": "~57.0.7",
+     "expo-font": "~57.0.4",
++    "expo-network": "57.0.3",
+     "expo-status-bar": "~57.0.1",
+     "lucide-react-native": "^1.23.0",
+     "react": "19.2.3",
+diff --git a/apps/rn-wallet-demo/src/screens/home/HomeScreen.tsx b/apps/rn-wallet-demo/src/screens/home/HomeScreen.tsx
+index dfc2e1f..d874830 100644
+--- a/apps/rn-wallet-demo/src/screens/home/HomeScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/home/HomeScreen.tsx
+@@ -49,6 +49,7 @@ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { Composition } from './Composition';
+ import { OnChainBalance } from './OnChainBalance';
++import { RefreshHealthBadge } from '../../wlwallet/RefreshHealthBadge';
+ 
+ const makeStyles = (p: Palette) => ({
+   heroHead: {
+@@ -314,6 +315,7 @@ export function HomeScreen({
+             </Label>
+             <View style={{ marginTop: 16 }}>
+               <Composition balance={balance} />
++              <RefreshHealthBadge />
+               <OnChainBalance balance={balance} />
+             </View>
+           </Band>
+diff --git a/apps/rn-wallet-demo/src/wlwallet/RefreshHealthBadge.tsx b/apps/rn-wallet-demo/src/wlwallet/RefreshHealthBadge.tsx
+new file mode 100644
+index 0000000..0c5310f
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/RefreshHealthBadge.tsx
+@@ -0,0 +1,224 @@
++// WLWallet add-on (not upstream): VTXO refresh health badge for the home screen.
++// Reads only public SDK hooks; no wallet actions. Rules live in refreshHealth.ts.
++import { useEffect, useMemo, useState } from 'react';
++import { Pressable, Text, View } from 'react-native';
++import {
++  useWalletBalance,
++  useWalletInfo,
++  useWalletList,
++  useWalletRefresh,
++} from '@lightninglabs/wavelength-react';
++import { formatSats } from '../lib/format';
++import { Palette, fonts } from '../theme/tokens';
++import { useTheme } from '../theme/ThemeProvider';
++import { useThemedStyles } from '../theme/useThemedStyles';
++import {
++  Health,
++  HealthLevel,
++  REFRESH_EVERY_MS,
++  aboutTime,
++  ago,
++  classifyRefreshHealth,
++  isStale,
++  noBlockStale,
++  phoneOffline,
++} from './refreshHealth';
++import { useNetworkState } from 'expo-network';
++
++const makeStyles = (p: Palette) => ({
++  card: {
++    borderRadius: 10,
++    borderWidth: 1,
++    gap: 6,
++    marginTop: 16,
++    padding: 14,
++  },
++  head: {
++    alignItems: 'center' as const,
++    flexDirection: 'row' as const,
++    gap: 10,
++  },
++  dot: { borderRadius: 6, height: 12, width: 12 },
++  title: { color: p.text, flex: 1, fontFamily: fonts.sans, fontSize: 15, fontWeight: '600' as const },
++  toggle: { color: p.muted, fontFamily: fonts.sans, fontSize: 12 },
++  body: { color: p.muted, fontFamily: fonts.sans, fontSize: 13, lineHeight: 19 },
++  row: {
++    borderTopColor: p.border,
++    borderTopWidth: 1,
++    flexDirection: 'row' as const,
++    justifyContent: 'space-between' as const,
++    paddingTop: 8,
++  },
++  rowText: { color: p.text, fontFamily: fonts.mono, fontSize: 12 },
++  rowMuted: { color: p.muted, fontFamily: fonts.mono, fontSize: 12 },
++});
++
++function copy(
++  h: Health,
++  offline: boolean,
++  noUpdateFor: string | null,
++): { title: string; body: string } {
++  const left = h.worstBlocksLeft ?? 0;
++  const sats = `${formatSats(h.satsAffected)} sats`;
++  switch (h.level) {
++    case 'green':
++      return {
++        title: 'Funds healthy',
++        body: `Next refresh opens in ${aboutTime(h.blocksUntilWindow ?? 0)}. Nothing to do yet.`,
++      };
++    case 'yellow':
++      return {
++        title: 'Refresh due',
++        body:
++          `Keep WLWallet open for a few minutes so ${sats} can refresh` +
++          ` (expires in ${aboutTime(left)}).` +
++          (h.noFreeWindow ? ' This operator has no free refresh window, so a fee may apply.' : ''),
++      };
++    case 'red':
++      return {
++        title: 'Urgent: refresh now',
++        body: `Open WLWallet and keep it open now. ${sats} expire in ${aboutTime(left)}.`,
++      };
++    case 'expired':
++      return {
++        title: 'Expired',
++        body: `${sats} passed expiry. Recovery depends on Lightning Labs; keep the app open so it can try.`,
++      };
++    case 'refreshing':
++      return { title: 'Refreshing…', body: `Refreshing ${sats}. Keep the app open until it finishes.` };
++    case 'unknown':
++    default:
++      return {
++        title: "Can't check refresh status",
++        body: offline
++          ? "You're offline. Funds can't refresh until you reconnect."
++          : noUpdateFor
++          ? `No new data from the network for ${noUpdateFor}. Funds can't refresh while offline; check your connection.`
++          : 'Waiting for a connection to the server.',
++      };
++  }
++}
++
++function tone(p: Palette, level: HealthLevel): { fill: string; soft: string } {
++  switch (level) {
++    case 'green':
++      return { fill: p.good, soft: p.goodSoft };
++    case 'yellow':
++    case 'refreshing':
++      return { fill: p.warn, soft: p.warnSoft };
++    case 'red':
++    case 'expired':
++      return { fill: p.bad, soft: p.badSoft };
++    default:
++      return { fill: p.faint, soft: p.surfaceAlt };
++  }
++}
++
++export function RefreshHealthBadge() {
++  const { palette } = useTheme();
++  const styles = useThemedStyles(makeStyles);
++  const info = useWalletInfo();
++  const balance = useWalletBalance();
++  const { list, listData } = useWalletList();
++  const { refresh } = useWalletRefresh();
++  const [open, setOpen] = useState(false);
++  const [startedAt] = useState(() => Date.now());
++  const [lastOkAt, setLastOkAt] = useState<number | null>(null);
++  const [lastFailed, setLastFailed] = useState(false);
++  const [now, setNow] = useState(() => Date.now());
++
++  // Own refresh timer: the engine stops polling once 'ready', so without this
++  // block height and connection status go stale while the app sits open.
++  useEffect(() => {
++    let alive = true;
++    const tick = () => {
++      setNow(Date.now());
++      refresh()
++        .then(() => {
++          if (alive) {
++            setLastOkAt(Date.now());
++            setLastFailed(false);
++          }
++        })
++        .catch(() => {
++          if (alive) setLastFailed(true);
++        })
++        .finally(() => {
++          if (alive) setNow(Date.now());
++        });
++    };
++    tick();
++    const id = setInterval(tick, REFRESH_EVERY_MS);
++    return () => {
++      alive = false;
++      clearInterval(id);
++    };
++  }, [refresh]);
++  const stale = isStale(lastOkAt, startedAt, lastFailed, now);
++
++  // Re-read the VTXO inventory when a new block arrives or the balance
++  // changes (a refresh or payment replaces VTXOs). Read-only RPC.
++  const height = info?.blockHeight ?? 0;
++  // When the block height last changed (start time until the first change).
++  const [heightSeenAt, setHeightSeenAt] = useState(startedAt);
++  useEffect(() => {
++    if (height > 0) setHeightSeenAt(Date.now());
++  }, [height]);
++  const chainStale = noBlockStale(heightSeenAt, now);
++  const offline = phoneOffline(useNetworkState());
++  const balanceKey = balance
++    ? `${balance.confirmedSat}/${balance.pendingInSat}/${balance.pendingOutSat}`
++    : '';
++  useEffect(() => {
++    void list({ view: 'vtxos' }).catch(() => undefined);
++  }, [list, height, balanceKey]);
++
++  const vtxos = listData?.vtxos?.vtxos ?? null;
++  const health = useMemo(
++    () =>
++      classifyRefreshHealth({
++        vtxos,
++        blockHeight: info?.blockHeight,
++        freeRefreshWindowBlocks: info?.serverInfo?.freeRefreshWindowBlocks,
++        serverConnected:
++          info?.serverConnected === true && !stale && !chainStale && !offline,
++      }),
++    [vtxos, info, stale, chainStale, offline],
++  );
++
++  if (health.level === 'none') {
++    return null;
++  }
++  const t = tone(palette, health.level);
++  const { title, body } = copy(health, offline, chainStale ? ago(now - heightSeenAt) : null);
++
++  return (
++    <Pressable
++      accessibilityRole="button"
++      accessibilityLabel={`Refresh status: ${title}`}
++      onPress={() => setOpen((o) => !o)}
++      style={[styles.card, { backgroundColor: t.soft, borderColor: t.fill }]}
++    >
++      <View style={styles.head}>
++        <View style={[styles.dot, { backgroundColor: t.fill }]} />
++        <Text style={styles.title}>{title}</Text>
++        <Text style={styles.toggle}>{open ? 'Hide' : 'Details'}</Text>
++      </View>
++      <Text style={styles.body}>{body}</Text>
++      {open && vtxos
++        ? vtxos.map((v) => (
++            <View key={v.outpoint} style={styles.row}>
++              <Text style={styles.rowText}>{formatSats(v.amountSat)} sats</Text>
++              <Text style={styles.rowMuted}>
++                {v.batchExpiry > 0 && height > 0
++                  ? `expires in ${aboutTime(v.batchExpiry - height)}`
++                  : 'expiry unknown'}
++                {' · '}
++                {v.status}
++              </Text>
++            </View>
++          ))
++        : null}
++    </Pressable>
++  );
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/refreshHealth.test.mjs b/apps/rn-wallet-demo/src/wlwallet/refreshHealth.test.mjs
+new file mode 100644
+index 0000000..4eb9008
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/refreshHealth.test.mjs
+@@ -0,0 +1,138 @@
++// WLWallet add-on tests. Run from apps/rn-wallet-demo:
++//   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/refreshHealth.test.mjs
++// (tsx is already in the SDK workspace via packages/react; no new dependency.)
++// Plain .mjs so the app's tsconfig (no node types) doesn't type-check it.
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  classifyRefreshHealth,
++  aboutTime,
++  ago,
++  isStale,
++  noBlockStale,
++  NO_BLOCK_STALE_MS,
++  phoneOffline,
++  RED_BLOCKS,
++} from './refreshHealth.ts';
++
++const H = 972_830;
++const W = 648; // mainnet freeRefreshWindowBlocks
++const v = (left, amountSat = 1000, status = 'live') => ({
++  amountSat,
++  status,
++  batchExpiry: H + left,
++});
++const run = (vtxos, extra = {}) =>
++  classifyRefreshHealth({
++    vtxos,
++    blockHeight: H,
++    freeRefreshWindowBlocks: W,
++    serverConnected: true,
++    ...extra,
++  });
++
++test('no VTXOs -> none (no badge)', () => {
++  assert.equal(run([]).level, 'none');
++});
++
++test('vtxos not loaded yet (null) -> unknown', () => {
++  assert.equal(run(null).level, 'unknown');
++});
++
++test('boundaries: window+1 green, window yellow, RED+1 yellow, RED red, 1 red, 0 expired, negative expired', () => {
++  assert.equal(run([v(W + 1)]).level, 'green');
++  assert.equal(run([v(W)]).level, 'yellow');
++  assert.equal(run([v(RED_BLOCKS + 1)]).level, 'yellow');
++  assert.equal(run([v(RED_BLOCKS)]).level, 'red');
++  assert.equal(run([v(1)]).level, 'red');
++  assert.equal(run([v(0)]).level, 'expired');
++  assert.equal(run([v(-50)]).level, 'expired');
++});
++
++test('green reports blocks until the window opens and worst blocks left', () => {
++  const h = run([v(1716, 2500)]); // our real mainnet test VTXO shape
++  assert.equal(h.level, 'green');
++  assert.equal(h.blocksUntilWindow, 1716 - W);
++  assert.equal(h.worstBlocksLeft, 1716);
++  assert.equal(h.satsAffected, 2500);
++});
++
++test('multiple VTXOs: worst level wins and sums only its sats', () => {
++  const h = run([v(2000, 5000), v(500, 1200), v(400, 800), v(1500, 300)]);
++  assert.equal(h.level, 'yellow');
++  assert.equal(h.satsAffected, 2000);
++  assert.equal(h.worstBlocksLeft, 400);
++  assert.equal(h.blocksUntilWindow, null);
++});
++
++test('refreshing overrides yellow but not red', () => {
++  assert.equal(run([v(500, 1000, 'forfeiting'), v(600)]).level, 'refreshing');
++  assert.equal(run([v(500, 1000, 'pending_forfeit')]).level, 'refreshing');
++  assert.equal(run([v(500, 1000, 'forfeiting'), v(100)]).level, 'red');
++});
++
++test('spending / unilateral_exit VTXOs are excluded', () => {
++  assert.equal(run([v(10, 1000, 'spending')]).level, 'none');
++  assert.equal(run([v(10, 1000, 'unilateral_exit'), v(2000)]).level, 'green');
++});
++
++test('offline, zero height, or missing info -> unknown, never green', () => {
++  assert.equal(run([v(2000)], { serverConnected: false }).level, 'unknown');
++  assert.equal(run([v(2000)], { blockHeight: 0 }).level, 'unknown');
++  assert.equal(run([v(2000)], { blockHeight: undefined }).level, 'unknown');
++});
++
++test('corrupt batchExpiry 0 -> unknown, not expired', () => {
++  const h = run([{ amountSat: 1000, status: 'live', batchExpiry: 0 }]);
++  assert.equal(h.level, 'unknown');
++});
++
++test('no free window advertised: yellow starts at 2x RED and flags noFreeWindow', () => {
++  const h = run([v(RED_BLOCKS * 2)], { freeRefreshWindowBlocks: 0 });
++  assert.equal(h.level, 'yellow');
++  assert.equal(h.noFreeWindow, true);
++  assert.equal(run([v(RED_BLOCKS * 2 + 1)], { freeRefreshWindowBlocks: 0 }).level, 'green');
++});
++
++test('a window narrower than RED still turns yellow before red', () => {
++  assert.equal(run([v(RED_BLOCKS + 1)], { freeRefreshWindowBlocks: 100 }).level, 'green');
++  assert.equal(run([v(RED_BLOCKS)], { freeRefreshWindowBlocks: 100 }).level, 'red');
++});
++
++test('isStale: failed refresh, old success, or no success since start', () => {
++  const t0 = 1_000_000;
++  assert.equal(isStale(null, t0, false, t0 + 60_000), false);
++  assert.equal(isStale(null, t0, false, t0 + 180_001), true);
++  assert.equal(isStale(t0 + 170_000, t0, false, t0 + 300_000), false);
++  assert.equal(isStale(t0, t0, false, t0 + 180_001), true);
++  assert.equal(isStale(t0 + 1, t0, true, t0 + 2), true);
++});
++
++test('noBlockStale: grey only after 90 min without a new block', () => {
++  const t0 = 1_000_000;
++  assert.equal(noBlockStale(t0, t0 + NO_BLOCK_STALE_MS), false);
++  assert.equal(noBlockStale(t0, t0 + NO_BLOCK_STALE_MS + 1), true);
++  assert.equal(noBlockStale(t0, t0 + 10 * 60_000), false);
++});
++
++test('phoneOffline: only explicit false counts as offline', () => {
++  assert.equal(phoneOffline({ isConnected: false }), true);
++  assert.equal(phoneOffline({ isConnected: true, isInternetReachable: false }), true);
++  assert.equal(phoneOffline({ isConnected: true, isInternetReachable: true }), false);
++  assert.equal(phoneOffline({}), false);
++  assert.equal(phoneOffline(null), false);
++});
++
++test('ago wording', () => {
++  assert.equal(ago(-5), '0 min');
++  assert.equal(ago(59 * 60_000), '59 min');
++  assert.equal(ago(92 * 60_000), '1 h 32 min');
++  assert.equal(ago(49 * 3_600_000), '2 days');
++});
++
++test('aboutTime wording', () => {
++  assert.equal(aboutTime(0), 'now');
++  assert.equal(aboutTime(6), 'about 1 hour');
++  assert.equal(aboutTime(144), 'about 24 hours');
++  assert.equal(aboutTime(1068), 'about 7 days');
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/refreshHealth.ts b/apps/rn-wallet-demo/src/wlwallet/refreshHealth.ts
+new file mode 100644
+index 0000000..ef6cdf9
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/refreshHealth.ts
+@@ -0,0 +1,204 @@
++// WLWallet add-on (not upstream): VTXO refresh health classifier.
++//
++// Pure function, no React or SDK runtime imports, so it is unit-testable and
++// survives upstream refactors. Inputs come from the public SDK API:
++// list({ view: 'vtxos' }) -> WalletVTXO[] and getInfo() -> WalletInfo.
++// Scope and rules: docs/validation/feature-scope-refresh-health.md.
++
++export type HealthLevel =
++  | 'none'
++  | 'unknown'
++  | 'green'
++  | 'yellow'
++  | 'red'
++  | 'expired'
++  | 'refreshing';
++
++// Minimal structural shape of the SDK's WalletVTXO we rely on.
++export type VtxoLike = {
++  amountSat: number;
++  status: string;
++  batchExpiry: number;
++};
++
++export type HealthInput = {
++  vtxos: readonly VtxoLike[] | null;
++  blockHeight: number | null | undefined;
++  freeRefreshWindowBlocks: number | null | undefined;
++  serverConnected: boolean | null | undefined;
++};
++
++export type Health = {
++  level: HealthLevel;
++  // Fewest blocks left among counted VTXOs (null when not computable).
++  worstBlocksLeft: number | null;
++  // Sats held by the VTXOs at the reported level.
++  satsAffected: number;
++  // Blocks until the free refresh window opens for the soonest VTXO (green only).
++  blocksUntilWindow: number | null;
++  // True when the operator advertises no free refresh window.
++  noFreeWindow: boolean;
++};
++
++// RED_BLOCKS: about 2 days. Earlier than the daemon's typical critical point
++// (~186 blocks in upstream docs), so the user has time to act.
++export const RED_BLOCKS = 288;
++export const BLOCKS_PER_DAY = 144;
++
++// Wallet-view states that mean a refresh round is in progress.
++const REFRESHING = new Set(['pending_forfeit', 'forfeiting', 'pending_round']);
++// States excluded from health: value already leaving via send or exit.
++const EXCLUDED = new Set(['spending', 'unilateral_exit', 'spent', 'forfeited', 'failed']);
++
++const RANK: Record<HealthLevel, number> = {
++  none: 0,
++  green: 1,
++  unknown: 2,
++  yellow: 3,
++  refreshing: 4,
++  red: 5,
++  expired: 6,
++};
++
++function result(level: HealthLevel, partial: Partial<Health> = {}): Health {
++  return {
++    level,
++    worstBlocksLeft: null,
++    satsAffected: 0,
++    blocksUntilWindow: null,
++    noFreeWindow: false,
++    ...partial,
++  };
++}
++
++export function classifyRefreshHealth(input: HealthInput): Health {
++  const counted = (input.vtxos ?? []).filter(
++    (v) => !EXCLUDED.has(v.status) && v.amountSat > 0,
++  );
++  if (input.vtxos === null) {
++    return result('unknown');
++  }
++  if (counted.length === 0) {
++    return result('none');
++  }
++
++  const height = input.blockHeight ?? 0;
++  const total = counted.reduce((s, v) => s + v.amountSat, 0);
++  // Never show green when the data might be stale or corrupt.
++  if (!input.serverConnected || !Number.isFinite(height) || height <= 0) {
++    return result('unknown', { satsAffected: total });
++  }
++
++  const rawWindow = input.freeRefreshWindowBlocks ?? 0;
++  const noFreeWindow = !(rawWindow > 0);
++  const windowBlocks = noFreeWindow ? RED_BLOCKS * 2 : rawWindow;
++  const yellowFrom = Math.max(windowBlocks, RED_BLOCKS);
++
++  let worst: HealthLevel = 'none';
++  let sats = 0;
++  let worstBlocksLeft: number | null = null;
++  let blocksUntilWindow: number | null = null;
++
++  for (const v of counted) {
++    let level: HealthLevel;
++    // batchExpiry 0 (or before any sane height) is corrupt, not "expired";
++    // the daemon itself refuses to act on it.
++    if (!(v.batchExpiry > 0)) {
++      level = 'unknown';
++    } else {
++      const left = v.batchExpiry - height;
++      worstBlocksLeft = worstBlocksLeft === null ? left : Math.min(worstBlocksLeft, left);
++      if (REFRESHING.has(v.status)) {
++        level = 'refreshing';
++      } else if (left <= 0) {
++        level = 'expired';
++      } else if (left <= RED_BLOCKS) {
++        level = 'red';
++      } else if (left <= yellowFrom) {
++        level = 'yellow';
++      } else {
++        level = 'green';
++        const untilWindow = left - yellowFrom;
++        blocksUntilWindow =
++          blocksUntilWindow === null ? untilWindow : Math.min(blocksUntilWindow, untilWindow);
++      }
++    }
++    if (RANK[level] > RANK[worst]) {
++      worst = level;
++      sats = v.amountSat;
++    } else if (level === worst) {
++      sats += v.amountSat;
++    }
++  }
++
++  return result(worst, {
++    worstBlocksLeft,
++    satsAffected: sats,
++    blocksUntilWindow: worst === 'green' ? blocksUntilWindow : null,
++    noFreeWindow,
++  });
++}
++
++// The SDK engine stops polling once the wallet is 'ready' (info, block height
++// and serverConnected only update after activity or a manual refresh), so the
++// badge refreshes on its own timer and treats old data as unknown.
++export const REFRESH_EVERY_MS = 60_000;
++export const STALE_AFTER_MS = 180_000;
++
++// isStale: true when the last refresh failed, or the last successful one
++// (or, before any, the start time) is older than maxAgeMs.
++export function isStale(
++  lastOkAt: number | null,
++  startedAt: number,
++  lastFailed: boolean,
++  now: number,
++  maxAgeMs: number = STALE_AFTER_MS,
++): boolean {
++  if (lastFailed) return true;
++  return now - (lastOkAt ?? startedAt) > maxAgeMs;
++}
++
++// The daemon's serverConnected flag does not drop on a network outage
++// (v0.2.0: set on ingress start, cleared only on shutdown/start failure/
++// incompatibility), and GetInfo is local, so refresh() still succeeds offline.
++// Interim offline signal: the block height stops advancing. Blocks average
++// ~10 min; P(no block in 90 min) is about e^-9 (~0.01%).
++export const NO_BLOCK_STALE_MS = 90 * 60_000;
++
++// noBlockStale: true when no new block height was seen for longer than maxMs
++// (heightSeenAt is when the height last changed, or the start time).
++export function noBlockStale(
++  heightSeenAt: number,
++  now: number,
++  maxMs: number = NO_BLOCK_STALE_MS,
++): boolean {
++  return now - heightSeenAt > maxMs;
++}
++
++// Phone-level connectivity (expo-network NetworkState). Offline only when
++// Android explicitly reports it; undefined means unknown, not offline.
++export type NetworkStateLike = {
++  isConnected?: boolean;
++  isInternetReachable?: boolean;
++};
++export function phoneOffline(state: NetworkStateLike | null | undefined): boolean {
++  return state?.isConnected === false || state?.isInternetReachable === false;
++}
++
++// Short elapsed-time text: "3 min", "1 h 32 min", "2 days".
++export function ago(ms: number): string {
++  const min = Math.max(0, Math.floor(ms / 60_000));
++  if (min < 60) return `${min} min`;
++  const h = Math.floor(min / 60);
++  if (h < 48) return `${h} h ${min % 60} min`;
++  return `${Math.floor(h / 24)} days`;
++}
++
++// "about N days" / "about N hours" from a block count (~10 min per block).
++export function aboutTime(blocks: number): string {
++  if (blocks <= 0) return 'now';
++  const hours = Math.round((blocks * 10) / 60);
++  if (hours < 36) return `about ${Math.max(1, hours)} hour${hours === 1 ? '' : 's'}`;
++  const days = Math.round(blocks / BLOCKS_PER_DAY);
++  return `about ${days} day${days === 1 ? '' : 's'}`;
++}
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index c329754..d77ca0f 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -162,6 +162,9 @@ importers:
+       expo-font:
+         specifier: ~57.0.4
+         version: 57.0.4(expo@57.0.30)(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3)
++      expo-network:
++        specifier: 57.0.3
++        version: 57.0.3(expo@57.0.30)(react@19.2.3)
+       expo-status-bar:
+         specifier: ~57.0.1
+         version: 57.0.1(expo@57.0.30)(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3)
+@@ -3509,6 +3512,12 @@ packages:
+     peerDependencies:
+       react-native: '*'
+ 
++  expo-network@57.0.3:
++    resolution: {integrity: sha512-sxBTB5VS24GASXMFMpcgg4jZB4VVELl/b3TCR0joLfzp4g/PkFhQwvKnyAahuheykw605wZe6YGBDyR8Ixa7mA==}
++    peerDependencies:
++      expo: '*'
++      react: '*'
++
+   expo-server@57.0.3:
+     resolution: {integrity: sha512-aK+LdKzauHSGmsOStZtyxdzv0zWssCkxTw3m4QuOhfDSJsZaMRTd9O41d8ixU/QfELTbaJ0oRNcF7JFV/7O9YQ==}
+     engines: {node: '>=20.16.0'}
+@@ -9274,6 +9283,11 @@ snapshots:
+     dependencies:
+       react-native: 0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3)
+ 
++  expo-network@57.0.3(expo@57.0.30)(react@19.2.3):
++    dependencies:
++      expo: 57.0.30(@babel/core@7.29.7)(@expo/dom-webview@57.0.0)(react-dom@19.2.7(react@19.2.3))(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3)(typescript@6.0.3)
++      react: 19.2.3
++
+   expo-server@57.0.3: {}
+ 
+   expo-status-bar@57.0.1(expo@57.0.30)(react-native@0.86.3(@babel/core@7.29.7)(@types/react@19.2.17)(react@19.2.3))(react@19.2.3):

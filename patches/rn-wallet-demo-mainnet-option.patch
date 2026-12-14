@@ -1,0 +1,82 @@
+diff --git a/apps/rn-wallet-demo/src/components/ui/NetworkPicker.tsx b/apps/rn-wallet-demo/src/components/ui/NetworkPicker.tsx
+index 98a2cc6..11a0848 100644
+--- a/apps/rn-wallet-demo/src/components/ui/NetworkPicker.tsx
++++ b/apps/rn-wallet-demo/src/components/ui/NetworkPicker.tsx
+@@ -14,6 +14,10 @@ const NETWORK_META: Record<
+   signet: { tone: 'fillViolet', blurb: 'Recommended for trying the demo' },
+   testnet: { tone: 'fillSky', blurb: 'The public Bitcoin testnet3' },
+   regtest: { tone: 'fillOrange', blurb: 'Your local dev stack' },
++  mainnet: {
++    tone: 'fillOrange',
++    blurb: 'REAL bitcoin. Small test amounts only',
++  },
+ };
+ 
+ const makeStyles = (p: Palette) => ({
+diff --git a/apps/rn-wallet-demo/src/lib/runtime-config.ts b/apps/rn-wallet-demo/src/lib/runtime-config.ts
+index be50098..f457751 100644
+--- a/apps/rn-wallet-demo/src/lib/runtime-config.ts
++++ b/apps/rn-wallet-demo/src/lib/runtime-config.ts
+@@ -6,13 +6,12 @@ import type { DebugLevel } from '@lightninglabs/wavelength-react';
+ // simulator shares the host loopback.
+ const HOST = Platform.OS === 'android' ? '10.0.2.2' : '127.0.0.1';
+ 
+-// NETWORKS are the selectable runtime networks. Mainnet is intentionally
+-// excluded: this build targets test networks only.
+-export const NETWORKS = ['signet', 'testnet', 'regtest'] as const;
++// NETWORKS are the selectable runtime networks. WLWallet local patch
++// (2026-10-23): mainnet added last, for owner-approved small mainnet tests on
++// local debug builds only. Signet stays first (default).
++export const NETWORKS = ['signet', 'testnet', 'regtest', 'mainnet'] as const;
+ 
+-// RuntimeNetwork is the demo's selectable network union. RuntimeConfig.network
+-// is optional and includes 'mainnet', so this narrows it to a required,
+-// test-only union for controlled pickers.
++// RuntimeNetwork is the demo's selectable network union.
+ export type RuntimeNetwork = (typeof NETWORKS)[number];
+ 
+ // WalletEndpoints is the per-wallet server endpoint snapshot, chosen at
+@@ -39,12 +38,29 @@ const regtestEndpoints: WalletEndpoints = {
+   debugLevel: 'debug',
+ };
+ 
++// mainnetEndpoints are hand-built (the SDK has no mainnet preset) from the
++// lightninglabs/wavelength v0.2.0 daemon defaults: waved/config.go (ark and
++// swap servers) and lwwallet/defaults.go (Esplora; staging hostname question
++// filed as lightninglabs/wavelength#1462). WLWallet local patch.
++const mainnetEndpoints: WalletEndpoints = {
++  arkServerAddress: 'wavelength.lightning.finance:443',
++  walletEsploraUrl: 'https://mempool.staging.lightningcluster.com/api',
++  swapServerAddress: 'swap.wavelength.lightning.finance:443',
++  arkServerInsecure: false,
++  swapServerInsecure: false,
++  debugLevel: 'info',
++};
++
+ // endpointsForNetwork returns the endpoint preset for a network: the SDK's
+-// hosted gRPC preset for signet/testnet, the local overlay for regtest.
++// hosted gRPC preset for signet/testnet, the local overlay for regtest, and
++// the hand-built mainnet set.
+ export function endpointsForNetwork(network: RuntimeNetwork): WalletEndpoints {
+   if (network === 'regtest') {
+     return { ...regtestEndpoints };
+   }
++  if (network === 'mainnet') {
++    return { ...mainnetEndpoints };
++  }
+   const preset = defaultConfig(network);
+ 
+   return {
+diff --git a/apps/rn-wallet-demo/src/lib/walletRegistry.ts b/apps/rn-wallet-demo/src/lib/walletRegistry.ts
+index 9bd260e..7af5289 100644
+--- a/apps/rn-wallet-demo/src/lib/walletRegistry.ts
++++ b/apps/rn-wallet-demo/src/lib/walletRegistry.ts
+@@ -146,7 +146,7 @@ export function runtimeConfigForEntry(
+   return {
+     network,
+     dataDir: entry.dataDir,
+-    allowMainnet: false,
++    allowMainnet: network === 'mainnet',
+     disableSwaps: false,
+     ...endpoints,
+   };

@@ -1,0 +1,409 @@
+diff --git a/apps/rn-wallet-demo/app.config.ts b/apps/rn-wallet-demo/app.config.ts
+index 49b2bd8..607de97 100644
+--- a/apps/rn-wallet-demo/app.config.ts
++++ b/apps/rn-wallet-demo/app.config.ts
+@@ -16,7 +16,31 @@ const IOS_PASSKEYS_ENV = 'WAVELENGTH_IOS_PASSKEYS';
+ // the demo builds on a checkout with no Apple developer setup at all. Nothing
+ // is lost today: the iOS half of the association still awaits a Team ID, so
+ // the entitlement cannot validate either way. See the README.
+-export default ({ config }: ConfigContext): ExpoConfig => {
++// WLWallet: build channel (see src/wlwallet/networkPolicy.ts). A test build
++// gets its own application id and name, so it installs next to the release
++// app with separate storage and can never open or overwrite release wallets.
++const CHANNEL_ENV = 'EXPO_PUBLIC_WLWALLET_CHANNEL';
++
++function withChannel(config: ExpoConfig): ExpoConfig {
++  if (process.env[CHANNEL_ENV] !== 'test') {
++    return config;
++  }
++  return {
++    ...config,
++    name: `${config.name} (Test)`,
++    android: {
++      ...config.android,
++      package: `${config.android?.package}.test`,
++    },
++    ios: {
++      ...config.ios,
++      bundleIdentifier: `${config.ios?.bundleIdentifier}.test`,
++    },
++  };
++}
++
++export default ({ config: raw }: ConfigContext): ExpoConfig => {
++  const config = withChannel(raw as ExpoConfig);
+   if (process.env[IOS_PASSKEYS_ENV] !== '1') {
+     return config as ExpoConfig;
+   }
+diff --git a/apps/rn-wallet-demo/src/WalletApp.tsx b/apps/rn-wallet-demo/src/WalletApp.tsx
+index b2cfd28..502deb0 100644
+--- a/apps/rn-wallet-demo/src/WalletApp.tsx
++++ b/apps/rn-wallet-demo/src/WalletApp.tsx
+@@ -8,6 +8,8 @@ import {
+ import type { WalletKind } from '@lightninglabs/wavelength-react';
+ import { getDefaultDataDir } from '@lightninglabs/wavelength-react-native';
+ import { AppShell } from './components/layout/AppShell';
++import { defaultNetwork } from './wlwallet/networkPolicy';
++import { CHANNEL } from './wlwallet/channel';
+ import { RecoveryBanner } from './components/RecoveryBanner';
+ import { ExitBanner } from './components/ExitBanner';
+ import { AppTab } from './components/layout/nav';
+@@ -121,7 +123,7 @@ export function WalletApp() {
+   // Derived display network: pendingNetwork (a legacy entry's unproven
+   // guess) wins while it is set, then the entry's own recorded network, then
+   // a fallback for screens rendered before any wallet is selected.
+-  const network = pendingNetwork?.network ?? activeEntry?.network ?? 'signet';
++  const network = pendingNetwork?.network ?? activeEntry?.network ?? defaultNetwork(CHANNEL);
+ 
+   // openWallet starts the runtime for a registry entry. Legacy entries with
+   // no recorded network detour through the network picker first. The mode is
+diff --git a/apps/rn-wallet-demo/src/components/layout/AppShell.tsx b/apps/rn-wallet-demo/src/components/layout/AppShell.tsx
+index 19820d2..e490bfa 100644
+--- a/apps/rn-wallet-demo/src/components/layout/AppShell.tsx
++++ b/apps/rn-wallet-demo/src/components/layout/AppShell.tsx
+@@ -5,6 +5,8 @@ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { AppTab } from './nav';
+ import { BottomTabs } from './BottomTabs';
+ import { TopBar } from './TopBar';
++import { NetworkBanner } from '../../wlwallet/NetworkBanner';
++import { useWalletInfo } from '@lightninglabs/wavelength-react';
+ 
+ const makeStyles = (p: Palette) => ({
+   root: {
+@@ -32,10 +34,14 @@ export function AppShell({
+   children: ReactNode;
+ }) {
+   const styles = useThemedStyles(makeStyles);
++  // WLWallet: the daemon-reported network wins over the registry entry, the
++  // same precedence TopBar uses for its label.
++  const info = useWalletInfo();
+ 
+   return (
+     <View style={styles.root}>
+       <TopBar network={network} />
++      <NetworkBanner network={info?.network || network} />
+       <View style={styles.content}>{children}</View>
+       <BottomTabs tab={tab} onTab={onTab} />
+     </View>
+diff --git a/apps/rn-wallet-demo/src/components/layout/AuthLayout.tsx b/apps/rn-wallet-demo/src/components/layout/AuthLayout.tsx
+index dc0441a..7a1362f 100644
+--- a/apps/rn-wallet-demo/src/components/layout/AuthLayout.tsx
++++ b/apps/rn-wallet-demo/src/components/layout/AuthLayout.tsx
+@@ -11,6 +11,7 @@ import { Palette, fonts } from '../../theme/tokens';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { BrandMark } from '../ui/BrandMark';
+ import { ThemeToggle } from '../ui/ThemeToggle';
++import { NetworkBanner } from '../../wlwallet/NetworkBanner';
+ 
+ const makeStyles = (p: Palette) => ({
+   root: {
+@@ -54,6 +55,7 @@ export function AuthLayout({
+ 
+   return (
+     <View style={[styles.root, { paddingTop: insets.top }]}>
++      <NetworkBanner network={network} />
+       <KeyboardAvoidingView
+         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+         style={{ flex: 1 }}
+diff --git a/apps/rn-wallet-demo/src/components/ui/NetworkPicker.tsx b/apps/rn-wallet-demo/src/components/ui/NetworkPicker.tsx
+index 11a0848..d56bc55 100644
+--- a/apps/rn-wallet-demo/src/components/ui/NetworkPicker.tsx
++++ b/apps/rn-wallet-demo/src/components/ui/NetworkPicker.tsx
+@@ -11,12 +11,12 @@ const NETWORK_META: Record<
+   RuntimeNetwork,
+   { tone: 'fillViolet' | 'fillSky' | 'fillOrange'; blurb: string }
+ > = {
+-  signet: { tone: 'fillViolet', blurb: 'Recommended for trying the demo' },
++  signet: { tone: 'fillViolet', blurb: 'Test coins with no value. For trying the app' },
+   testnet: { tone: 'fillSky', blurb: 'The public Bitcoin testnet3' },
+   regtest: { tone: 'fillOrange', blurb: 'Your local dev stack' },
+   mainnet: {
+     tone: 'fillOrange',
+-    blurb: 'REAL bitcoin. Small test amounts only',
++    blurb: 'Real bitcoin. Beta software: keep amounts small',
+   },
+ };
+ 
+diff --git a/apps/rn-wallet-demo/src/screens/onboarding/ChooseNetworkScreen.tsx b/apps/rn-wallet-demo/src/screens/onboarding/ChooseNetworkScreen.tsx
+index 27ca040..c98a533 100644
+--- a/apps/rn-wallet-demo/src/screens/onboarding/ChooseNetworkScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/onboarding/ChooseNetworkScreen.tsx
+@@ -12,11 +12,12 @@ import { NetworkPicker } from '../../components/ui/NetworkPicker';
+ import { ToggleRow } from '../../components/ui/ToggleRow';
+ import {
+   endpointsForNetwork,
+-  NETWORKS,
+   RuntimeNetwork,
+   WalletEndpoints,
+ } from '../../lib/runtime-config';
+ import { Palette, fonts } from '../../theme/tokens';
++import { pickerNetworks } from '../../wlwallet/networkPolicy';
++import { CHANNEL } from '../../wlwallet/channel';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ 
+@@ -88,9 +89,9 @@ export function ChooseNetworkScreen({
+ }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+-  const availableNetworks = NETWORKS.filter(
+-    (n) => n !== 'regtest' || regtestUnlocked,
+-  );
++  // WLWallet: networks and default come from the build channel
++  // (release: mainnet first; test: signet first). See wlwallet/networkPolicy.ts.
++  const availableNetworks: RuntimeNetwork[] = pickerNetworks(CHANNEL, regtestUnlocked);
+ 
+   const [network, setNetwork] = useState<RuntimeNetwork>(availableNetworks[0]);
+   const [endpoints, setEndpoints] = useState<WalletEndpoints>(() =>
+diff --git a/apps/rn-wallet-demo/src/screens/onboarding/WalletSetupScreen.tsx b/apps/rn-wallet-demo/src/screens/onboarding/WalletSetupScreen.tsx
+index 4074ed7..2032626 100644
+--- a/apps/rn-wallet-demo/src/screens/onboarding/WalletSetupScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/onboarding/WalletSetupScreen.tsx
+@@ -12,11 +12,12 @@ import { NetworkPicker } from '../../components/ui/NetworkPicker';
+ import { ToggleRow } from '../../components/ui/ToggleRow';
+ import {
+   endpointsForNetwork,
+-  NETWORKS,
+   RuntimeNetwork,
+   WalletEndpoints,
+ } from '../../lib/runtime-config';
+ import { Palette, fonts } from '../../theme/tokens';
++import { pickerNetworks } from '../../wlwallet/networkPolicy';
++import { CHANNEL } from '../../wlwallet/channel';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ 
+@@ -102,9 +103,9 @@ export function WalletSetupScreen({
+ }) {
+   const { palette } = useTheme();
+   const styles = useThemedStyles(makeStyles);
+-  const availableNetworks = NETWORKS.filter(
+-    (n) => n !== 'regtest' || regtestUnlocked,
+-  );
++  // WLWallet: networks and default come from the build channel
++  // (release: mainnet first; test: signet first). See wlwallet/networkPolicy.ts.
++  const availableNetworks: RuntimeNetwork[] = pickerNetworks(CHANNEL, regtestUnlocked);
+ 
+   const [name, setName] = useState('My Wallet');
+   const [network, setNetwork] = useState<RuntimeNetwork>(availableNetworks[0]);
+diff --git a/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx b/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
+index ab9beca..51ed2a3 100644
+--- a/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
++++ b/apps/rn-wallet-demo/src/screens/send/QuoteReview.tsx
+@@ -135,7 +135,9 @@ export function QuoteReview({
+   error,
+   onConfirm,
+   onRefresh,
++  network,
+ }: {
++  network: string;
+   quote: PrepareSendResult;
+   destination: string;
+   expired: boolean;
+@@ -167,6 +169,12 @@ export function QuoteReview({
+         {quote.invoiceDescription ? (
+           <SummaryRow label="For" value={quote.invoiceDescription} />
+         ) : null}
++        {/* WLWallet: always show which network the payment is on. */}
++        <SummaryRow
++          label="Network"
++          value={network === 'mainnet' ? 'mainnet (real bitcoin)' : `${network} (test coins)`}
++          mono
++        />
+         <SummaryRow label="Amount" value={`${formatSats(quote.amountSat)} sats`} mono />
+         <SummaryRow
+           label={feeLabel(quote.rail)}
+diff --git a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+index c613dd2..0d5fbae 100644
+--- a/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/send/SendScreen.tsx
+@@ -486,6 +486,7 @@ export function SendScreen({
+           </View>
+         </Band>
+         <QuoteReview
++          network={network}
+           quote={quote}
+           destination={dest}
+           expired={secondsLeft <= 0}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/NetworkBanner.tsx b/apps/rn-wallet-demo/src/wlwallet/NetworkBanner.tsx
+new file mode 100644
+index 0000000..7b2ffc0
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/NetworkBanner.tsx
+@@ -0,0 +1,40 @@
++// WLWallet add-on: persistent warning strip.
++// - Any non-mainnet wallet: "SIGNET - TEST COINS, NO REAL VALUE" so test coins
++//   are never mistaken for bitcoin (and the reverse: a user who sees no
++//   banner knows they are on mainnet).
++// - Test-channel builds additionally say "TEST BUILD" so a Signet-first test
++//   APK is never mistaken for the release app.
++// Renders nothing for a mainnet wallet in a release build.
++import { Text, View } from 'react-native';
++import { Palette, fonts } from '../theme/tokens';
++import { useThemedStyles } from '../theme/useThemedStyles';
++import { bannerText } from './networkPolicy';
++import { CHANNEL } from './channel';
++
++const makeStyles = (p: Palette) => ({
++  bar: {
++    backgroundColor: p.warnSoft,
++    borderBottomColor: p.warn,
++    borderBottomWidth: 1,
++    paddingHorizontal: 12,
++    paddingVertical: 6,
++  },
++  text: {
++    color: p.warn,
++    fontFamily: fonts.sansSemiBold,
++    fontSize: 12,
++    letterSpacing: 0.5,
++    textAlign: 'center' as const,
++  },
++});
++
++export function NetworkBanner({ network }: { network: string | null | undefined }) {
++  const styles = useThemedStyles(makeStyles);
++  const text = bannerText(network, CHANNEL === 'test');
++  if (!text) return null;
++  return (
++    <View style={styles.bar} accessibilityRole="alert">
++      <Text style={styles.text}>{text}</Text>
++    </View>
++  );
++}
+diff --git a/apps/rn-wallet-demo/src/wlwallet/channel.ts b/apps/rn-wallet-demo/src/wlwallet/channel.ts
+new file mode 100644
+index 0000000..bffffe2
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/channel.ts
+@@ -0,0 +1,7 @@
++// WLWallet add-on: the build channel, fixed at build time.
++// EXPO_PUBLIC_* variables are inlined into the JS bundle by Expo's Babel
++// preset, so this is a constant in the shipped app, not a runtime switch.
++// See networkPolicy.ts for what each channel means.
++import { parseChannel } from './networkPolicy';
++
++export const CHANNEL = parseChannel(process.env.EXPO_PUBLIC_WLWALLET_CHANNEL);
+diff --git a/apps/rn-wallet-demo/src/wlwallet/networkPolicy.test.mjs b/apps/rn-wallet-demo/src/wlwallet/networkPolicy.test.mjs
+new file mode 100644
+index 0000000..0aabfe3
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/networkPolicy.test.mjs
+@@ -0,0 +1,49 @@
++// Run from apps/rn-wallet-demo:
++//   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/networkPolicy.test.mjs
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { parseChannel, pickerNetworks, defaultNetwork, isTestCoins, bannerText } from './networkPolicy.ts';
++
++test('channel: only the exact string "test" selects the test channel', () => {
++  assert.equal(parseChannel('test'), 'test');
++  for (const raw of [undefined, null, '', 'release', 'TEST', 'Test', ' test', 'signet', 'dev']) {
++    assert.equal(parseChannel(raw), 'release', String(raw));
++  }
++});
++
++test('release build: mainnet default, signet available, no testnet/regtest', () => {
++  assert.equal(defaultNetwork('release'), 'mainnet');
++  assert.deepEqual(pickerNetworks('release', false), ['mainnet', 'signet']);
++  // the long-press dev gate never exposes regtest in a release build
++  assert.deepEqual(pickerNetworks('release', true), ['mainnet', 'signet']);
++});
++
++test('test build: signet default, mainnet available, regtest only behind the gate', () => {
++  assert.equal(defaultNetwork('test'), 'signet');
++  assert.deepEqual(pickerNetworks('test', false), ['signet', 'mainnet']);
++  assert.deepEqual(pickerNetworks('test', true), ['signet', 'mainnet', 'regtest']);
++});
++
++test('testnet3 is never offered', () => {
++  for (const c of ['release', 'test']) for (const g of [false, true]) {
++    assert.ok(!pickerNetworks(c, g).includes('testnet'));
++  }
++});
++
++test('test-coin banner: everything except mainnet, including unknown', () => {
++  assert.equal(isTestCoins('mainnet'), false);
++  for (const n of ['signet', 'testnet', 'regtest', null, undefined, '']) {
++    assert.equal(isTestCoins(n), true, String(n));
++  }
++});
++
++test('banner: none for mainnet in release; warns for signet; marks test builds', () => {
++  assert.equal(bannerText('mainnet', false), null);
++  assert.equal(bannerText('signet', false), 'SIGNET - TEST COINS, NO REAL VALUE');
++  assert.equal(bannerText('signet', true), 'TEST BUILD · SIGNET - TEST COINS, NO REAL VALUE');
++  assert.equal(bannerText('mainnet', true), 'TEST BUILD');
++  // non-network labels used by pre-wallet screens
++  assert.equal(bannerText('wallets', false), null);
++  assert.equal(bannerText('wallets', true), 'TEST BUILD');
++  assert.equal(bannerText(undefined, false), null);
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/networkPolicy.ts b/apps/rn-wallet-demo/src/wlwallet/networkPolicy.ts
+new file mode 100644
+index 0000000..a4cfee2
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/networkPolicy.ts
+@@ -0,0 +1,62 @@
++// WLWallet add-on (not upstream): which networks the wallet picker offers and
++// which one is preselected, per build channel.
++//
++// Owner decision 2026-11-18: the released APK defaults to mainnet. Every
++// change is first tested in a separate "test" build that defaults to Signet;
++// only after it passes there does it ship in a mainnet (release) build.
++//
++// The channel is fixed at build time (EXPO_PUBLIC_WLWALLET_CHANNEL, inlined by
++// Expo's Babel preset). Unset or unknown means 'release', so a build made
++// without the variable can never silently become a Signet-first test build
++// that users mistake for the real wallet, and a typo never enables dev
++// networks. Pure module, no React Native imports, so it is unit-testable.
++
++export type Channel = 'release' | 'test';
++
++export type PolicyNetwork = 'mainnet' | 'signet' | 'testnet' | 'regtest';
++
++export function parseChannel(raw: string | undefined | null): Channel {
++  return raw === 'test' ? 'test' : 'release';
++}
++
++// pickerNetworks lists the networks shown when creating or restoring a
++// wallet, default first. testnet3 is not offered in either channel (not a
++// WLWallet target; legacy entries that already use it still open, because a
++// wallet's network is read from its registry entry, not from this list).
++// regtest stays behind the existing long-press dev gate, test channel only.
++export function pickerNetworks(
++  channel: Channel,
++  regtestUnlocked: boolean,
++): PolicyNetwork[] {
++  if (channel === 'release') {
++    return ['mainnet', 'signet'];
++  }
++  return regtestUnlocked ? ['signet', 'mainnet', 'regtest'] : ['signet', 'mainnet'];
++}
++
++export function defaultNetwork(channel: Channel): PolicyNetwork {
++  return pickerNetworks(channel, false)[0];
++}
++
++// isTestCoins is true for every network whose coins have no value; the UI
++// shows a persistent warning banner for these.
++export function isTestCoins(network: string | null | undefined): boolean {
++  return network !== 'mainnet';
++}
++
++const KNOWN_NETWORKS = new Set(['mainnet', 'signet', 'testnet', 'testnet4', 'regtest']);
++
++// bannerText is the persistent warning strip's text, or null for none.
++// Pre-wallet screens pass non-network labels (e.g. "wallets"); those get no
++// network warning, only the test-build marker.
++export function bannerText(
++  network: string | null | undefined,
++  testBuild: boolean,
++): string | null {
++  const parts: string[] = [];
++  if (testBuild) parts.push('TEST BUILD');
++  if (network && KNOWN_NETWORKS.has(network) && isTestCoins(network)) {
++    parts.push(`${network.toUpperCase()} - TEST COINS, NO REAL VALUE`);
++  }
++  return parts.length ? parts.join(' · ') : null;
++}

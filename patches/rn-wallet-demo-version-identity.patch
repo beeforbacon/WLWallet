@@ -1,0 +1,172 @@
+diff --git a/apps/rn-wallet-demo/app.config.ts b/apps/rn-wallet-demo/app.config.ts
+index 607de97..681b8dd 100644
+--- a/apps/rn-wallet-demo/app.config.ts
++++ b/apps/rn-wallet-demo/app.config.ts
+@@ -1,4 +1,6 @@
+ import type { ConfigContext, ExpoConfig } from 'expo/config';
++// WLWallet: app name and version (versionName/versionCode) come from one file.
++import wlVersion from './wlwallet.version.json';
+ 
+ // The relying party whose /.well-known/ association files vouch for this demo
+ // app. Passkeys bind to it on both platforms, but only iOS declares it as an
+@@ -21,6 +23,18 @@ const IOS_PASSKEYS_ENV = 'WAVELENGTH_IOS_PASSKEYS';
+ // app with separate storage and can never open or overwrite release wallets.
+ const CHANNEL_ENV = 'EXPO_PUBLIC_WLWALLET_CHANNEL';
+ 
++// WLWallet: display name and version. The Android package ID is NOT changed
++// here: it is permanent once users install, and is decided separately
++// (DEVELOPMENT_PLAN.md, before the repo goes public).
++function withIdentity(config: ExpoConfig): ExpoConfig {
++  return {
++    ...config,
++    name: 'WLWallet',
++    version: wlVersion.version,
++    android: { ...config.android, versionCode: wlVersion.versionCode },
++  };
++}
++
+ function withChannel(config: ExpoConfig): ExpoConfig {
+   if (process.env[CHANNEL_ENV] !== 'test') {
+     return config;
+@@ -40,7 +54,7 @@ function withChannel(config: ExpoConfig): ExpoConfig {
+ }
+ 
+ export default ({ config: raw }: ConfigContext): ExpoConfig => {
+-  const config = withChannel(raw as ExpoConfig);
++  const config = withChannel(withIdentity(raw as ExpoConfig));
+   if (process.env[IOS_PASSKEYS_ENV] !== '1') {
+     return config as ExpoConfig;
+   }
+diff --git a/apps/rn-wallet-demo/src/WalletApp.tsx b/apps/rn-wallet-demo/src/WalletApp.tsx
+index da5ed4f..29e978c 100644
+--- a/apps/rn-wallet-demo/src/WalletApp.tsx
++++ b/apps/rn-wallet-demo/src/WalletApp.tsx
+@@ -595,7 +595,7 @@ export function WalletApp() {
+     return (
+       <LoadingScreen
+         network={network}
+-        title="Starting Wavelength"
++        title="Starting WLWallet"
+         sub="Initialising the embedded wallet runtime."
+       />
+     );
+diff --git a/apps/rn-wallet-demo/src/components/ui/BrandMark.tsx b/apps/rn-wallet-demo/src/components/ui/BrandMark.tsx
+index a5f293f..7e6d426 100644
+--- a/apps/rn-wallet-demo/src/components/ui/BrandMark.tsx
++++ b/apps/rn-wallet-demo/src/components/ui/BrandMark.tsx
+@@ -25,6 +25,7 @@ const makeStyles = (p: Palette) => ({
+   under: {
+     alignItems: 'flex-end' as const,
+     flexDirection: 'row' as const,
++    gap: 6,
+     justifyContent: 'space-between' as const,
+   },
+   row: {
+@@ -59,8 +60,9 @@ export function BrandMark({ size = 'md' }: { size?: 'sm' | 'md' }) {
+   return (
+     <View style={styles.root}>
+       <Text style={[styles.word, { fontSize: size === 'sm' ? 14 : 15 }]}>
+-        <Text style={styles.wordAccent}>Wave</Text>
+-        length
++        {/* WLWallet: own wordmark; the cluster + tag credit Wavelength. */}
++        <Text style={styles.wordAccent}>WL</Text>
++        Wallet
+       </Text>
+       <View style={styles.under}>
+         <View style={styles.row}>
+@@ -78,7 +80,7 @@ export function BrandMark({ size = 'md' }: { size?: 'sm' | 'md' }) {
+             />
+           ))}
+         </View>
+-        <Text style={styles.tag}>demo</Text>
++        <Text style={styles.tag}>powered by Wavelength</Text>
+       </View>
+     </View>
+   );
+diff --git a/apps/rn-wallet-demo/src/screens/settings/SettingsScreen.tsx b/apps/rn-wallet-demo/src/screens/settings/SettingsScreen.tsx
+index 95192b0..9be86c5 100644
+--- a/apps/rn-wallet-demo/src/screens/settings/SettingsScreen.tsx
++++ b/apps/rn-wallet-demo/src/screens/settings/SettingsScreen.tsx
+@@ -33,6 +33,7 @@ import { Palette, fonts } from '../../theme/tokens';
+ import { useTheme } from '../../theme/ThemeProvider';
+ import { useThemedStyles } from '../../theme/useThemedStyles';
+ import { RecoveryPhraseSection } from '../../wlwallet/PhraseBackup';
++import { APP_NAME, WAVELENGTH_SDK, versionLabel } from '../../wlwallet/version';
+ import type { PhraseBackup } from '../../wlwallet/phraseVaultCrypto';
+ 
+ const makeStyles = (p: Palette) => ({
+@@ -400,8 +401,10 @@ export function SettingsScreen({
+       <Band tinted>
+         <Label rule>About</Label>
+         <View style={styles.rows}>
+-          <SummaryRow label="Version" value={info?.version || '-'} mono />
+-          <SummaryRow label="Commit" value={info?.commit || '-'} mono />
++          <SummaryRow label={APP_NAME} value={versionLabel()} mono />
++          <SummaryRow label="Powered by" value={`Wavelength SDK ${WAVELENGTH_SDK}`} mono />
++          <SummaryRow label="Wavelength daemon" value={info?.version || '-'} mono />
++          <SummaryRow label="Daemon commit" value={info?.commit || '-'} mono />
+         </View>
+       </Band>
+ 
+diff --git a/apps/rn-wallet-demo/src/wlwallet/version.test.mjs b/apps/rn-wallet-demo/src/wlwallet/version.test.mjs
+new file mode 100644
+index 0000000..0b052ea
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/version.test.mjs
+@@ -0,0 +1,24 @@
++// Run from apps/rn-wallet-demo:
++//   node --import ../../packages/react/node_modules/tsx/dist/esm/index.mjs --test src/wlwallet/version.test.mjs
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++
++const v = JSON.parse(readFileSync(new URL('../../wlwallet.version.json', import.meta.url)));
++
++// Owner 2026-11-20: new versions are 0.0.x-beta (no .N counter); the old
++// -beta.N form is still accepted so past tags' trees pass.
++test('version is SemVer with an optional -beta / -rc suffix', () => {
++  assert.match(v.version, /^\d+\.\d+\.\d+(-(beta|rc)(\.\d+)?)?$/);
++});
++
++test('versionCode is a positive integer', () => {
++  assert.ok(Number.isInteger(v.versionCode) && v.versionCode > 0);
++});
++
++test('wavelengthSdk matches the vendored SDK runtime version', () => {
++  const src = readFileSync(new URL('../../../../packages/core/src/version.ts', import.meta.url), 'utf8');
++  const m = src.match(/RUNTIME_MANIFEST_VERSION = '([^']+)'/);
++  assert.ok(m, 'RUNTIME_MANIFEST_VERSION not found');
++  assert.equal(v.wavelengthSdk, m[1]);
++});
+diff --git a/apps/rn-wallet-demo/src/wlwallet/version.ts b/apps/rn-wallet-demo/src/wlwallet/version.ts
+new file mode 100644
+index 0000000..995e2f0
+--- /dev/null
++++ b/apps/rn-wallet-demo/src/wlwallet/version.ts
+@@ -0,0 +1,14 @@
++// WLWallet add-on: app identity and version, read from wlwallet.version.json
++// (the same file app.config.ts uses for the Android versionName/versionCode).
++import v from '../../wlwallet.version.json';
++import { CHANNEL } from './channel';
++
++export const APP_NAME = 'WLWallet';
++export const APP_VERSION: string = v.version;
++export const APP_BUILD: number = v.versionCode;
++export const WAVELENGTH_SDK: string = v.wavelengthSdk;
++
++// e.g. "0.0.3-beta (build 4) · Test"
++export function versionLabel(channel: string = CHANNEL): string {
++  return `${APP_VERSION} (build ${APP_BUILD})${channel === 'test' ? ' · Test' : ''}`;
++}
+diff --git a/apps/rn-wallet-demo/wlwallet.version.json b/apps/rn-wallet-demo/wlwallet.version.json
+new file mode 100644
+index 0000000..5e3242b
+--- /dev/null
++++ b/apps/rn-wallet-demo/wlwallet.version.json
+@@ -0,0 +1,6 @@
++{
++  "_comment": "WLWallet version, single source of truth. version = what users see (SemVer, 0.0.x-beta). versionCode = Android build number, +1 for every APK that leaves this machine, never reused. wavelengthSdk = the Wavelength SDK/daemon release this build is built on (checked by version.test.mjs).",
++  "version": "0.0.4-beta",
++  "versionCode": 5,
++  "wavelengthSdk": "v0.2.1"
++}
