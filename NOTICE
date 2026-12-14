@@ -1,0 +1,9 @@
+WLWallet
+Copyright (c) 2026 beeforbacon
+
+The patches in `patches/` modify the Wavelength SDK reference app, which is:
+
+Copyright (C) 2026 Lightning Labs and The Lightning Network Developers
+
+and is distributed under the MIT License
+(https://github.com/lightninglabs/wavelength-sdk/blob/main/LICENSE).

@@ -87,6 +87,6 @@ accept outside code contributions or pull requests; see
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The Wavelength SDK is © Lightning Labs and
+MIT, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The Wavelength SDK is © Lightning Labs and
 also MIT licensed. WLWallet is an independent project, not made or
 endorsed by Lightning Labs.
